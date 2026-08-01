@@ -13,7 +13,7 @@ PAD_ZERO = ct.PaddingMode.ZERO
 
 
 @ct.kernel(occupancy=1)
-def _rms_fwd(X, W, Y, Rstd, TILE_M: ConstInt, TILE_N: ConstInt, eps: ConstFloat):
+def _rms_fwd(X, W, Y, Rstd, TILE_M: ConstInt, TILE_N: ConstInt, eps: ConstFloat, DOWNCAST: ConstInt):
     bid = ct.bid(0)
     M, N = X.shape[0], X.shape[1]
     blocks = ct.num_blocks(0)
@@ -31,11 +31,16 @@ def _rms_fwd(X, W, Y, Rstd, TILE_M: ConstInt, TILE_N: ConstInt, eps: ConstFloat)
         )
         r = ct.rsqrt(ct.sum(x * x, axis=1, keepdims=True) * rcp + e)
         ct.store(Rstd, index=(i,), tile=ct.reshape(r, (TILE_M,)), allow_tma=False)
-        ct.store(Y, index=(i, 0), tile=ct.astype(x * r * w, X.dtype), allow_tma=False, latency=3)
+        xr = x * r
+        if DOWNCAST == 1:
+            # Cohere-style semantics: round x*rstd to the input dtype BEFORE
+            # multiplying by weight (`weight * hidden.to(input_dtype)`).
+            xr = ct.astype(ct.astype(xr, X.dtype), ct.float32)
+        ct.store(Y, index=(i, 0), tile=ct.astype(xr * w, X.dtype), allow_tma=False, latency=3)
 
 
 @ct.kernel(occupancy=1)
-def _rms_bwd(dx, dy, x, weight, Rstd, dw_partial, TILE_M: ConstInt, TILE_N: ConstInt):
+def _rms_bwd(dx, dy, x, weight, Rstd, dw_partial, TILE_M: ConstInt, TILE_N: ConstInt, DOWNCAST: ConstInt):
     bid = ct.bid(0)
     M, N = x.shape[0], x.shape[1]
     blocks = ct.num_blocks(0)
@@ -63,7 +68,11 @@ def _rms_bwd(dx, dy, x, weight, Rstd, dw_partial, TILE_M: ConstInt, TILE_N: Cons
         wdy = dyt * w
         c = ct.sum(xhat * wdy, axis=1, keepdims=True) * rcp
         ct.store(dx, index=(i, 0), tile=ct.astype((wdy - xhat * c) * r, dx.dtype), allow_tma=False, latency=3)
-        dw_acc = dw_acc + ct.sum(dyt * xhat, axis=0, keepdims=True)
+        if DOWNCAST == 1:
+            # dw uses the rounded x_hat that the forward actually multiplied by w.
+            dw_acc = dw_acc + ct.sum(dyt * ct.astype(ct.astype(xhat, x.dtype), ct.float32), axis=0, keepdims=True)
+        else:
+            dw_acc = dw_acc + ct.sum(dyt * xhat, axis=0, keepdims=True)
 
     ct.store(dw_partial, index=(bid, 0), tile=dw_acc, allow_tma=False)
 
@@ -104,7 +113,7 @@ def _bwd_tiles(M, N):
 
 class CuTileRMSNormFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps):
+    def forward(ctx, x, weight, eps, downcast_before_scale=False):
         shape = x.shape
         N = shape[-1]
         x2 = x.reshape(-1, N)
@@ -119,10 +128,12 @@ class CuTileRMSNormFunction(torch.autograd.Function):
         stream = torch.cuda.current_stream()
         y = torch.empty_like(x2)
         rstd = torch.empty(M, dtype=torch.float32, device=x.device)
-        ct.launch(stream, (g,), _rms_fwd, (x2, weight, y, rstd, tm, tn, eps))
+        downcast = 1 if downcast_before_scale else 0
+        ct.launch(stream, (g,), _rms_fwd, (x2, weight, y, rstd, tm, tn, eps, downcast))
 
         ctx.save_for_backward(x, weight, rstd)
         ctx.eps = eps
+        ctx.downcast = downcast
         return y.view(shape)
 
     @staticmethod
@@ -145,12 +156,12 @@ class CuTileRMSNormFunction(torch.autograd.Function):
         stream = torch.cuda.current_stream()
         dx = torch.empty_like(x2)
         dwp = torch.empty((g, T), device=x.device, dtype=torch.float32)
-        ct.launch(stream, (g,), _rms_bwd, (dx, dy2, x2, weight, rstd, dwp, tm, T))
+        ct.launch(stream, (g,), _rms_bwd, (dx, dy2, x2, weight, rstd, dwp, tm, T, ctx.downcast))
 
         dw = dwp.sum(0)
         if No != T:
             dw = dw[:No]
-        return dx.view(shape), dw.to(weight.dtype), None
+        return dx.view(shape), dw.to(weight.dtype), None, None
 
 
 class CuTileRMSNorm(nn.Module):
@@ -168,9 +179,16 @@ class CuTileRMSNorm(nn.Module):
         return f"{self.weight.shape[0]}, eps={self.variance_epsilon}"
 
 
-def rms_norm(x, weight, eps=1e-6, **_kw):
-    """Standalone cuTILE RMSNorm."""
-    return CuTileRMSNormFunction.apply(x, weight, eps)
+def rms_norm(x, weight, eps=1e-6, downcast_before_scale=False, **_kw):
+    """Standalone cuTILE RMSNorm.
+
+    Args:
+        downcast_before_scale: If True, round ``x * rstd`` back to the input
+            dtype before multiplying by ``weight`` (Cohere/T5 semantics:
+            ``weight * hidden.to(input_dtype)``). Default False keeps the
+            all-fp32 pipeline (Qwen/Gemma semantics).
+    """
+    return CuTileRMSNormFunction.apply(x, weight, eps, downcast_before_scale)
 
 
 register_patch(

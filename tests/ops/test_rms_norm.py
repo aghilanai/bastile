@@ -92,6 +92,48 @@ def test_large_batch_bf16():
     print("✓ RMSNorm large batch bf16 works")
 
 
+def test_cohere2_moe_semantics():
+    """With downcast_before_scale=True the kernel should match Cohere2MoeRMSNorm.
+
+    Cohere scales by weight AFTER downcasting the normed activations to the
+    input dtype (``weight * hidden.to(input_dtype)``); forward should be
+    bit-exact in bf16 and grads should agree within rounding noise.
+    """
+    from transformers.models.cohere2_moe.modeling_cohere2_moe import Cohere2MoeRMSNorm
+
+    from bastile.ops.rms_norm import rms_norm
+
+    torch.manual_seed(0)
+    hidden_size = 2048
+    eps = 1e-6
+
+    for dtype in (torch.bfloat16, torch.float32):
+        x = torch.randn(2, 256, hidden_size, device="cuda", dtype=dtype, requires_grad=True)
+        ref_mod = Cohere2MoeRMSNorm(hidden_size, eps=eps).to("cuda", dtype)
+        with torch.no_grad():
+            ref_mod.weight.copy_(torch.randn(hidden_size) * 0.2 + 1.0)
+        dy = torch.randn_like(x)
+
+        out_ref = ref_mod(x)
+        out_ref.backward(dy)
+        dx_ref, dw_ref = x.grad.clone(), ref_mod.weight.grad.clone()
+
+        x2 = x.detach().clone().requires_grad_(True)
+        w2 = ref_mod.weight.detach().clone().requires_grad_(True)
+        out = rms_norm(x2, w2, eps=eps, downcast_before_scale=True)
+        out.backward(dy)
+
+        if dtype == torch.bfloat16:
+            assert torch.equal(out, out_ref), "bf16 forward not bit-exact vs Cohere2MoeRMSNorm"
+        else:
+            torch.testing.assert_close(out, out_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x2.grad, dx_ref, rtol=1e-2, atol=1e-2)
+        # dw sums thousands of products that upstream rounds to bf16 per element;
+        # agreement is at accumulated-rounding-noise level.
+        torch.testing.assert_close(w2.grad.float(), dw_ref.float(), rtol=5e-2, atol=1.0)
+    print("✓ RMSNorm matches Cohere2MoeRMSNorm (downcast-before-scale) fwd+bwd")
+
+
 def run_all():
     print("=" * 60)
     print("RMSNorm Tests")
@@ -99,6 +141,7 @@ def run_all():
     test_forward_matches_pytorch()
     test_backward_matches_pytorch()
     test_large_batch_bf16()
+    test_cohere2_moe_semantics()
     print("✓ All RMSNorm tests passed\n")
 
 

@@ -15,6 +15,10 @@ from .registry import PatchInfo, clone_patch, get_registry, register_patch
 
 logger = logging.getLogger(__name__)
 
+# Original ForCausalLM.forward implementations replaced by the fused
+# linear-cross-entropy patch, keyed by patch name, so reset() can restore them.
+_lce_originals: dict[str, tuple[str, str, Any]] = {}
+
 
 def _ensure_qwen3_5_compat_patches_registered() -> None:
     """Register Qwen3.5 aliases for the existing CuTile kernels."""
@@ -67,6 +71,122 @@ def _ensure_qwen3_5_compat_patches_registered() -> None:
             priority=10,
             models=["qwen3_5"],
         )
+
+
+def _ensure_cohere2_moe_patches_registered() -> None:
+    """Register cohere2_moe (North-Mini) patches for the CuTile kernels."""
+    registry = get_registry()
+
+    if registry.get("rms_norm_cohere2_moe") is None:
+        from .ops.rms_norm import rms_norm
+
+        class CuTileCohere2MoeRMSNorm(nn.Module):
+            """Cohere2Moe RMSNorm wrapper backed by the CuTile kernel.
+
+            Cohere scales by weight AFTER downcasting the normed activations
+            to the input dtype (``weight * hidden.to(input_dtype)``), hence
+            ``downcast_before_scale=True`` for bit-exact bf16 parity.
+            """
+
+            def __init__(self, hidden_size, eps: float = 1e-6):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(hidden_size))
+                self.variance_epsilon = eps
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return rms_norm(x, self.weight, self.variance_epsilon, downcast_before_scale=True)
+
+            def extra_repr(self) -> str:
+                return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
+
+        register_patch(
+            name="rms_norm_cohere2_moe",
+            description="CuTile RMSNorm for Cohere2Moe (weight applied after downcast)",
+            target_module="transformers.models.cohere2_moe.modeling_cohere2_moe",
+            target_attr="Cohere2MoeRMSNorm",
+            replacement=CuTileCohere2MoeRMSNorm,
+            has_backward=True,
+            priority=10,
+            models=["cohere2_moe"],
+        )
+
+    if registry.get("rope_cohere2_moe") is None:
+        from .ops.rope_interleaved import apply_rotary_pos_emb as rope_interleaved_apply
+
+        register_patch(
+            name="rope_cohere2_moe",
+            description="CuTile RoPE for Cohere2Moe (interleaved rotary layout)",
+            target_module="transformers.models.cohere2_moe.modeling_cohere2_moe",
+            target_attr="apply_rotary_pos_emb",
+            replacement=rope_interleaved_apply,
+            has_backward=True,
+            priority=10,
+            models=["cohere2_moe"],
+        )
+
+    # MoE experts patch registered in ops/moe (see experts.py)
+
+
+def _bastile_lce_forward_cohere2_moe(
+    self,
+    input_ids=None,
+    attention_mask=None,
+    position_ids=None,
+    past_key_values=None,
+    inputs_embeds=None,
+    labels=None,
+    use_cache=None,
+    logits_to_keep=0,
+    **kwargs,
+):
+    from .ops.fused_linear_cross_entropy import fused_linear_cross_entropy
+
+    outputs = self.model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        past_key_values=past_key_values,
+        inputs_embeds=inputs_embeds,
+        use_cache=use_cache,
+        **kwargs,
+    )
+
+    hidden_states = outputs.last_hidden_state
+    logits = None
+    loss = None
+
+    if self.training and labels is not None:
+        shift_hidden = hidden_states[..., :-1, :]
+        # logits = (lm_head(h)) * logit_scale; CE(s * (h @ W^T)) == CE((s * h) @ W^T),
+        # so fold logit_scale into the hidden states fed to the fused kernel.
+        if self.logit_scale != 1.0:
+            shift_hidden = shift_hidden * self.logit_scale
+        shift_hidden = shift_hidden.contiguous()
+        shift_labels = labels[..., 1:].contiguous()
+        loss = fused_linear_cross_entropy(
+            shift_hidden,
+            self.lm_head.weight,
+            shift_labels,
+            bias=getattr(self.lm_head, "bias", None),
+            ignore_index=-100,
+        )
+    else:
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        logits = logits * self.logit_scale
+        if labels is not None:
+            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
+
+    from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+
+    return MoeCausalLMOutputWithPast(
+        loss=loss,
+        logits=logits,
+        past_key_values=outputs.past_key_values,
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        router_logits=outputs.router_logits,
+    )
 
 
 def _bastile_lce_forward_qwen3_5(
@@ -215,6 +335,7 @@ def apply(
     from . import ops  # noqa: F401
 
     _ensure_qwen3_5_compat_patches_registered()
+    _ensure_cohere2_moe_patches_registered()
 
     registry = get_registry()
 
@@ -263,6 +384,12 @@ def apply(
                 "Gemma3ForCausalLM",
                 bastile_lce_forward,
             ),
+            (
+                "cohere2_moe",
+                "transformers.models.cohere2_moe.modeling_cohere2_moe",
+                "Cohere2MoeForCausalLM",
+                _bastile_lce_forward_cohere2_moe,
+            ),
         ]
 
         for target_model_type, module_path, class_name, replacement in lce_targets:
@@ -270,8 +397,12 @@ def apply(
                 continue
             try:
                 module = importlib.import_module(module_path)
-                getattr(module, class_name).forward = replacement
-                applied.append(f"fused_linear_cross_entropy_{target_model_type}")
+                cls = getattr(module, class_name)
+                lce_name = f"fused_linear_cross_entropy_{target_model_type}"
+                if lce_name not in _lce_originals:
+                    _lce_originals[lce_name] = (module_path, class_name, cls.forward)
+                cls.forward = replacement
+                applied.append(lce_name)
                 logger.info(
                     "Applied fused linear cross-entropy for %s (skips logits materialization)",
                     target_model_type,
@@ -323,10 +454,18 @@ def reset(names: list[str] | None = None) -> list[str]:
     registry = get_registry()
 
     if names is None:
-        names = registry.get_applied()
+        names = registry.get_applied() + list(_lce_originals.keys())
 
     reset_names = []
     for name in names:
+        if name in _lce_originals:
+            module_path, class_name, original = _lce_originals.pop(name)
+            module = _import_module(module_path)
+            if module is not None:
+                getattr(module, class_name).forward = original
+                logger.info(f"Reset patch: {name}")
+                reset_names.append(name)
+            continue
         patch = registry.get(name)
         if patch and _reset_patch(patch):
             reset_names.append(name)

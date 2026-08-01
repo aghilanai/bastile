@@ -36,6 +36,8 @@ bench-all: bench-8b bench-0.6b bench-3.5-9b
 # Run ops unit tests
 test:
 	uv run python3 -m tests.ops.run_all
+	uv run python3 -m tests.ops.test_rope_interleaved
+	uv run python3 -m tests.ops.test_cohere2_moe_patches
 
 # Lint and format
 lint:
