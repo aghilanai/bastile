@@ -1,6 +1,8 @@
-"""CuTile DeepSeek-V4 Compressed Sparse Attention (CSA) — forward kernel.
+"""CuTile DeepSeek-V4 Compressed Sparse Attention (CSA) — forward + backward.
 
-Kernel B of docs/dsv4_sparse_attention_design.md. Replaces the eager attention
+Kernels B and C of docs/dsv4_sparse_attention_design.md (forward here; the
+backward lives in the "Stage 2" section below and is wrapped together with the
+forward by the ``csa_attention`` autograd op). Replaces the eager attention
 core of a `compressed_sparse_attention` layer in HF's ``modeling_deepseek_v4``,
 which materializes dense ``[B, 64, S, S + T_c]`` logits/probs (~10.6 GB bf16 at
 S=8192) even though each query only sees:
@@ -362,7 +364,7 @@ def eager_csa_reference(
 # picked-entry) pairs are counting-sorted entry-major with
 # ``moe.routing.build_routing`` (num_experts = B * T_c bins; the forward's -1
 # pick sentinels are remapped to B * T_c, routing's own >= num_experts EP
-# sentinel) at ``tile_m = 64`` so every 64-pair m-tile lies inside one entry
+# sentinel) at ``tile_m = 32`` so every 32-pair m-tile lies inside one entry
 # group; a gather-prologue pass (the ``experts.py`` F1/B0 pattern) turns each
 # m-tile into one fp32 partial [D], and a per-entry pass reduces the group's
 # partials in fixed ascending tile order. No float atomics anywhere; every
@@ -577,9 +579,9 @@ def _csa_bwd_dkv_gather_partial(
     """Per-m-tile partial dkv of one compressed entry (gather-prologue pass).
 
     The padded routing layout guarantees the whole tile belongs to one entry,
-    so the program resolves its entry once, re-gathers the 64 pair rows' q/dO
-    per head, recomputes p from the saved LSE, and folds everything into a
-    single [1, D] fp32 partial via fixed-shape mmas — deterministic.
+    so the program resolves its entry once, re-gathers the TILE_P pair rows'
+    q/dO per head, recomputes p from the saved LSE, and folds everything into
+    a single [1, D] fp32 partial via fixed-shape mmas — deterministic.
     """
     m = ct.bid(0)
     rows_flat = ct.astype(ct.load(row_src, index=(m,), shape=(TILE_P,), padding_mode=PAD_ZERO), ct.int32)
@@ -744,7 +746,12 @@ def _csa_backward(
     # Gathered dkv: counting-sort the (query, picked-entry) pairs entry-major
     # (deterministic), then partial-per-m-tile + fixed-order per-entry reduce.
     num_entries = B * T_c
-    tile_p = 64
+    # ncu (S=4096 Flash): the partial kernel is latency-bound at 6.25%
+    # occupancy — 226 KB static SMEM caps it at 1 CTA/SM (compute 7.3%, DRAM
+    # 10.8%). TILE_P = 32 halves the two gathered (TILE_P, D) staging tiles and
+    # measured 2.8x on the kernel (1862 -> 660 ms) with identical per-entry
+    # sums; an occupancy=2 hint measured neutral-negative (1948 ms).
+    tile_p = 32
     b_off = (torch.arange(B, device=device, dtype=torch.int32) * T_c).view(B, 1, 1)
     ids = torch.where(idx < 0, torch.full_like(idx, num_entries), idx + b_off)
     plan = build_routing(ids.reshape(B * S, topk), num_entries, tile_m=tile_p)

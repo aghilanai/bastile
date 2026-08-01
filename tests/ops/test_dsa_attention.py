@@ -174,7 +174,7 @@ def test_backward_sentinels_and_unpicked_entries():
         B, H, S, D, T_c, topk, window, seed=7, label="bwd all-sentinel", idx_override=drop_entry
     )
     assert not (idx == T_c - 1).any()
-    d_comp = grads[2]
+    d_comp = grads[2].reshape(B, T_c, D)
     assert (d_comp[0, T_c - 1] == 0).all(), "never-picked entry must get an exactly-zero gradient"
     picked = torch.zeros(T_c, dtype=torch.bool, device="cuda")
     picked[idx[idx >= 0].long()] = True
