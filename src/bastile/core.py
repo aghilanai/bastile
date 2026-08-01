@@ -19,6 +19,73 @@ logger = logging.getLogger(__name__)
 # linear-cross-entropy patch, keyed by patch name, so reset() can restore them.
 _lce_originals: dict[str, tuple[str, str, Any]] = {}
 
+# Original grouped_mm experts forward, stored while the bastile dispatcher is installed.
+_experts_originals: dict[str, Any] = {}
+
+
+def _moe_experts_module_compatible(module: Any) -> bool:
+    """True when the experts module matches the fused kernels' contract.
+
+    The CuTile path implements exactly the cohere2_moe-style geometry:
+    concatenated non-transposed [gate;up] weights, no biases, default SwiGLU
+    gating. Anything else falls back to the stock grouped_mm path.
+    """
+    try:
+        from transformers.integrations.moe import _default_apply_gate
+    except ImportError:
+        return False
+    return (
+        getattr(module, "has_gate", False)
+        and not getattr(module, "has_bias", True)
+        and not getattr(module, "is_transposed", True)
+        and getattr(module, "is_concatenated", False)
+        and type(module)._apply_gate is _default_apply_gate
+        and getattr(getattr(module, "config", None), "hidden_act", None) == "silu"
+        and getattr(module, "gate_up_proj", None) is not None
+        and module.gate_up_proj.dtype == torch.bfloat16
+        and module.gate_up_proj.is_cuda
+    )
+
+
+def _bastile_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """grouped_mm dispatch override: fused CuTile path when compatible."""
+    if _moe_experts_module_compatible(self):
+        from .ops.moe import moe_experts
+
+        return moe_experts(
+            hidden_states, top_k_index, top_k_weights, self.gate_up_proj, self.down_proj, self.num_experts
+        )
+    original = _experts_originals.get("moe_experts_grouped_mm")
+    if original is None:  # not installed (direct call) — use the live upstream fn
+        from transformers.integrations.moe import grouped_mm_experts_forward as original
+    return original(self, hidden_states, top_k_index, top_k_weights)
+
+
+def _apply_moe_experts_hook() -> list[str]:
+    """Route the 'grouped_mm' experts implementation through the CuTile fused path.
+
+    transformers dispatches experts through ALL_EXPERTS_FUNCTIONS (default key
+    'grouped_mm'), not through a module attribute, so this hook mutates the
+    interface's global mapping rather than going through the patch registry.
+    Also registers an explicit 'bastile' key so users can opt in via
+    `experts_implementation="bastile"` in from_pretrained.
+    """
+    try:
+        from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+    except ImportError as e:
+        logger.warning(f"Could not apply MoE experts hook: {e}")
+        return []
+
+    applied = []
+    ALL_EXPERTS_FUNCTIONS.register("bastile", _bastile_experts_forward)
+    applied.append("moe_experts_bastile")
+    if "moe_experts_grouped_mm" not in _experts_originals:
+        _experts_originals["moe_experts_grouped_mm"] = ALL_EXPERTS_FUNCTIONS._global_mapping["grouped_mm"]
+        ALL_EXPERTS_FUNCTIONS.register("grouped_mm", _bastile_experts_forward)
+        logger.info("Applied MoE experts hook: grouped_mm now dispatches to CuTile fused path when compatible")
+    applied.append("moe_experts_grouped_mm")
+    return applied
+
 
 def _ensure_qwen3_5_compat_patches_registered() -> None:
     """Register Qwen3.5 aliases for the existing CuTile kernels."""
@@ -121,6 +188,18 @@ def _ensure_cohere2_moe_patches_registered() -> None:
             replacement=rope_interleaved_apply,
             has_backward=True,
             priority=10,
+            models=["cohere2_moe"],
+        )
+
+    if registry.get("swiglu_cohere2_moe") is None:
+        # Only layer 0 (and shared experts, absent in North-Mini) uses the dense
+        # Cohere2MoeMLP, but the patch is free: same ctor signature as Qwen3MLP.
+        clone_patch(
+            "swiglu_qwen3",
+            name="swiglu_cohere2_moe",
+            description="CuTile SwiGLU MLP with fast math for Cohere2Moe dense layers",
+            target_module="transformers.models.cohere2_moe.modeling_cohere2_moe",
+            target_attr="Cohere2MoeMLP",
             models=["cohere2_moe"],
         )
 
@@ -312,6 +391,7 @@ def apply(
     swiglu: bool = True,
     rope: bool = True,
     fused_linear_cross_entropy: bool = True,
+    moe_experts: bool = True,
     model_type: str | None = None,
     **kwargs,
 ) -> list[str]:
@@ -410,6 +490,10 @@ def apply(
             except Exception as e:
                 logger.warning(f"Could not apply fused linear cross-entropy for {target_model_type}: {e}")
 
+    # Route MoE expert dispatch through the fused CuTile kernels
+    if moe_experts and (model_type is None or model_type == "cohere2_moe"):
+        applied += _apply_moe_experts_hook()
+
     # Warmup kernels to avoid JIT overhead during training
     try:
         from .autotune import warmup_all_kernels
@@ -454,10 +538,22 @@ def reset(names: list[str] | None = None) -> list[str]:
     registry = get_registry()
 
     if names is None:
-        names = registry.get_applied() + list(_lce_originals.keys())
+        names = registry.get_applied() + list(_lce_originals.keys()) + list(_experts_originals.keys())
 
     reset_names = []
     for name in names:
+        if name in _experts_originals:
+            original = _experts_originals.pop(name)
+            try:
+                from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+
+                ALL_EXPERTS_FUNCTIONS.register("grouped_mm", original)
+                ALL_EXPERTS_FUNCTIONS._global_mapping.pop("bastile", None)
+                logger.info(f"Reset patch: {name}")
+                reset_names.append(name)
+            except ImportError:
+                pass
+            continue
         if name in _lce_originals:
             module_path, class_name, original = _lce_originals.pop(name)
             module = _import_module(module_path)
