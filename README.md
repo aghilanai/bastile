@@ -93,6 +93,29 @@ scaffolding around the expert GEMMs drops from ~75% of block time to ~25%.
 
 ![North-Mini Latency](assets/bench_north_mini_8l_latency.png)
 
+## DeepSeek-V4-Flash (deepseek_v4)
+
+CuTile kernels for [deepseek-ai/DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)
+training: fused MoE experts with DeepSeek's clamped SwiGLU, fused Sinkhorn
+hyper-connections (mHC), **CSA sparse attention forward + backward** (the
+first open-source training kernels for DeepSeek sparse attention — window +
+top-k gathered entries + sink in one online softmax, deterministic gradients),
+fused linear cross-entropy, RMSNorm. HCA/sliding layers currently stay on the
+upstream eager path.
+
+4 layers, batch 1, bf16, forward+backward — single GB200:
+
+| seq_len | PyTorch (eager attn) | Bastile | Throughput | Peak memory |
+|---|---|---|---|---|
+| 4096 | 369.9 ms/iter | 328.9 ms/iter | **+12.5%** | 120.4 → 118.7 GB |
+| 8192 | 970.7 ms/iter | 832.7 ms/iter | **+16.6%** | 166.4 → 147.6 GB |
+
+Kernel-level: CSA attention 3.5x forward / 1.6x forward+backward vs eager at
+S=8192 with 7x less attention memory; hyper-connections 3.35x per site
+(468 -> 15 launches); MoE experts 1.22x. Upstream transformers has no
+sdpa/flash path for this architecture — attention on the remaining eager
+(HCA) layers is the dominant residual cost and the next kernel target.
+
 ## Installation
 
 ```bash
