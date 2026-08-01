@@ -14,3 +14,6 @@ wheels/
 
 # scratch
 fa_cutile/
+
+# torch profiler chrome traces
+*_profile.json
