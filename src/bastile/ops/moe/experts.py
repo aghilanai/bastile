@@ -634,61 +634,6 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-# ---------------------------------------------------------------------------
-# Activation recompute policy
-# ---------------------------------------------------------------------------
-# The non-recompute path saves gateup (s_pad, 2I) + inter (s_pad, I) +
-# down_out (s_pad, H) in bf16 — about 8.7 KB per (token, expert) row for the
-# North-Mini geometry (I = 768, H = 2048), i.e. ~2.4 GB per MoE layer at
-# T = 32K tokens (S = 262144 rows). Recompute mode drops all three and
-# rebuilds them in backward by re-running F1 -> SW -> F2 (deterministic, so
-# gradients are bit-identical).
-#
-# Threshold calibration (GB200, North-Mini geometry, fused kernels; measured
-# with the standalone experts microbench, 30 timed iters after warmup):
-#   S = 65536  (T = 8192):  fwd+bwd 3.58 ms -> 4.49 ms (+0.92 ms, +25.6%),
-#                           saved state held between fwd and bwd 0.75 -> 0.03 GB
-#   S = 262144 (T = 32768): fwd+bwd 11.47 ms -> 14.58 ms (+3.11 ms, +27.1%),
-#                           saved state held between fwd and bwd 2.56 -> 0.14 GB
-# The relative cost is flat in S (recompute re-runs exactly the forward GEMMs,
-# ~0.85x of one forward), so there is no S where recompute costs <10% of the
-# MoE *experts block* itself. But the experts block is only ~25-30% of a full
-# North-Mini training step at long sequence (attention dominates; measured
-# end-to-end tax of forcing recompute on the 8L model, batch 1: +3.7% step
-# time at seq 16K (322 -> 334 ms) and +2.2% at seq 32K (964 -> 985 ms) — see
-# tests/benchmarks/e2e/north_mini_longseq.py), so end-to-end
-# the tax sits well under the 10% budget at every S. The threshold is
-# therefore picked on the memory side: below S = 131072 the three buffers are
-# < 1.2 GB/layer (< 60 GB across the full 48-MoE-layer model) and saving is
-# not what decides whether the run fits, while at S >= 131072 (T >= 16K tokens
-# at top-8) they grow past 1.2 GB/layer and become THE long-sequence blocker.
-_RECOMPUTE_AUTO_THRESHOLD = 131072  # S = num_tokens * top_k
-
-# Module-level policy set via bastile.apply(moe_recompute=...): True / False /
-# "auto" (default). Per-call `recompute=` on moe_experts() overrides it.
-_recompute_policy: bool | str = "auto"
-
-
-def set_recompute_policy(policy: bool | str) -> None:
-    """Set the module-level recompute policy: True, False, or "auto"."""
-    if policy not in (True, False, "auto"):
-        raise ValueError(f'moe_recompute must be True, False, or "auto", got {policy!r}')
-    global _recompute_policy
-    _recompute_policy = policy
-
-
-def get_recompute_policy() -> bool | str:
-    return _recompute_policy
-
-
-def _resolve_recompute(recompute: bool | None, s: int) -> bool:
-    if recompute is not None:
-        return bool(recompute)
-    if _recompute_policy == "auto":
-        return s >= _RECOMPUTE_AUTO_THRESHOLD
-    return bool(_recompute_policy)
-
-
 def _forward_gemms(
     hidden_c: Tensor,
     row_src: Tensor,
@@ -706,11 +651,9 @@ def _forward_gemms(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Run F1 (gather gate_up GEMM) -> SW (SwiGLU fwd) -> F2 (down GEMM).
 
-    Shared by forward and by the recompute path in backward. Every kernel is
-    deterministic and the autotune choice is cached per shape bucket, so a
-    second invocation on the same inputs rebuilds bit-identical buffers.
-    ``swiglu_limit`` enables the clamped SwiGLU (DeepSeek-V4); the recompute
-    replay passes the same limit, so the rebuilt buffers stay bit-identical.
+    Every kernel is deterministic and the autotune choice is cached per shape
+    bucket, so repeated invocations on the same inputs build bit-identical
+    buffers. ``swiglu_limit`` enables the clamped SwiGLU (DeepSeek-V4).
     """
     device = hidden_c.device
     wdtype = gate_up_proj.dtype
@@ -800,7 +743,6 @@ class MoEExpertsFunction(torch.autograd.Function):
         gate_up_proj: Tensor,
         down_proj: Tensor,
         num_experts: int,
-        recompute: bool = False,
         swiglu_limit: float | None = None,
     ) -> Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -840,7 +782,7 @@ class MoEExpertsFunction(torch.autograd.Function):
             (down_out, plan.inv_perm, weights_flat, out, num_tokens, top_k, _COMB_T, _COMB_H),
         )
 
-        saved = [
+        ctx.save_for_backward(
             hidden_c,
             weights_flat,
             gate_up_proj,
@@ -850,15 +792,10 @@ class MoEExpertsFunction(torch.autograd.Function):
             plan.inv_perm,
             plan.offsets_padded,
             plan.offsets_padded_full,
-        ]
-        if not recompute:
-            # gateup + inter + down_out are (s_pad, 2I) + (s_pad, I) +
-            # (s_pad, H) bf16 — by far the largest saved state. Recompute mode
-            # drops them here and rebuilds them in backward via _forward_gemms
-            # (deterministic kernels -> bit-identical gradients).
-            saved += [gateup, inter, down_out]
-        ctx.save_for_backward(*saved)
-        ctx.recompute = recompute
+            gateup,
+            inter,
+            down_out,
+        )
         ctx.swiglu_limit = swiglu_limit
         ctx.dims = (num_tokens, top_k, hidden_dim, inter_dim, num_experts, tile_m, s_pad)
         ctx.weights_dtype = top_k_weights.dtype
@@ -876,33 +813,13 @@ class MoEExpertsFunction(torch.autograd.Function):
             inv_perm,
             offsets_padded,
             offsets_padded_full,
-            *acts,
+            gateup,
+            inter,
+            down_out,
         ) = ctx.saved_tensors
         num_tokens, top_k, hidden_dim, inter_dim, num_experts, tile_m, s_pad = ctx.dims
         s = num_tokens * top_k
         swiglu_limit = ctx.swiglu_limit
-
-        if ctx.recompute:
-            # Rebuild the forward activations from the saved routing plan.
-            # F1 -> SW -> F2 are deterministic (fixed-order reductions, cached
-            # autotune configs), so these buffers — and hence every gradient
-            # below — are bit-identical to the non-recompute path.
-            gateup, inter, down_out = _forward_gemms(
-                hidden_c,
-                row_src,
-                offsets_padded_full,
-                gate_up_proj,
-                down_proj,
-                s=s,
-                s_pad=s_pad,
-                tile_m=tile_m,
-                num_experts=num_experts,
-                hidden_dim=hidden_dim,
-                inter_dim=inter_dim,
-                swiglu_limit=swiglu_limit,
-            )
-        else:
-            gateup, inter, down_out = acts
         device = grad_out.device
         wdtype = gate_up_proj.dtype
         tile_e = next_power_of_2(num_experts)
@@ -1007,7 +924,7 @@ class MoEExpertsFunction(torch.autograd.Function):
         d_down_proj = torch.nn.functional.grouped_mm(d_down_out.t(), inter, offs=offsets_padded)
 
         d_top_k_weights = dw_router_flat.view(num_tokens, top_k).to(ctx.weights_dtype)
-        return d_hidden, None, d_top_k_weights, d_gate_up_proj, d_down_proj, None, None, None
+        return d_hidden, None, d_top_k_weights, d_gate_up_proj, d_down_proj, None, None
 
 
 def moe_experts(
@@ -1017,7 +934,6 @@ def moe_experts(
     gate_up_proj: Tensor,
     down_proj: Tensor,
     num_experts: int,
-    recompute: bool | None = None,
     swiglu_limit: float | None = None,
 ) -> Tensor:
     """Fused MoE expert block: y[t] = sum_j w[t,j] * SwiGLU-MLP_{e(t,j)}(x[t]).
@@ -1033,11 +949,6 @@ def moe_experts(
         gate_up_proj: (num_experts, 2 * inter_dim, hidden_dim), non-transposed.
         down_proj: (num_experts, hidden_dim, inter_dim), non-transposed.
         num_experts: number of local experts.
-        recompute: drop the large forward activations (gateup / inter /
-            down_out) and rebuild them in backward. Gradients are bit-identical
-            (all kernels are deterministic); costs roughly one extra forward's
-            GEMM time in backward. None (default) defers to the module policy
-            set via ``set_recompute_policy`` / ``bastile.apply(moe_recompute=...)``.
         swiglu_limit: clamp bound of DeepSeek-V4's clamped SwiGLU
             (``gate.clamp(max=limit)``, ``up.clamp(-limit, limit)`` before
             ``silu(gate) * up``). ``None`` (default) keeps the plain SwiGLU and
@@ -1045,7 +956,6 @@ def moe_experts(
             torch.clamp autograd semantics exactly (gradient passes at the
             boundary, zero strictly beyond it).
     """
-    resolved = _resolve_recompute(recompute, hidden_states.shape[0] * top_k_index.size(-1))
     return MoEExpertsFunction.apply(
-        hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, num_experts, resolved, swiglu_limit
+        hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, num_experts, swiglu_limit
     )

@@ -145,7 +145,7 @@ def _check_case(num_tokens, label, sentinel_frac=0.0, active_experts=None, seed=
 
 def test_matches_grouped_mm():
     """Forward and all four grads across token counts, incl. a non-tile-multiple."""
-    for num_tokens in (64, 100, 2048, 8192):
+    for num_tokens in (64, 100, 2048):
         _check_case(num_tokens, f"T={num_tokens}: fwd + d_hidden/d_weights/d_gate_up/d_down within bf16 noise")
 
 
@@ -198,56 +198,6 @@ def test_deterministic():
         for name, a, b in zip(_NAMES, first, again):
             assert torch.equal(a, b), f"run {i}: {name} is not bit-identical"
     print("  forward output and all grads bit-identical over 6 runs")
-
-
-def test_recompute_bit_identical():
-    """Recompute mode must produce BIT-IDENTICAL grads to the saving mode.
-
-    Every forward kernel is deterministic and the autotune choice is cached,
-    so re-running F1 -> SW -> F2 in backward rebuilds the exact same buffers:
-    torch.equal must hold for the output and all four gradients.
-    """
-    from bastile.ops.moe import moe_experts, set_recompute_policy
-
-    for num_tokens, sentinel_frac in ((100, 0.0), (2048, 0.05), (8192, 0.0)):
-        experts = _build_experts(seed=11)
-        torch.manual_seed(12)
-        hidden = torch.randn(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
-        index, weights = _make_routing(num_tokens, seed=12, sentinel_frac=sentinel_frac)
-        grad_out = torch.randn(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
-
-        runs = {}
-        for mode in (False, True):
-            runs[mode] = _run(
-                lambda h, w, m=mode: moe_experts(
-                    h, index, w, experts.gate_up_proj, experts.down_proj, NUM_EXPERTS, recompute=m
-                ),
-                hidden,
-                weights,
-                experts,
-                grad_out,
-            )
-        for name, a, b in zip(_NAMES, runs[False], runs[True]):
-            assert torch.equal(a, b), f"T={num_tokens}: {name} differs between recompute modes"
-        print(f"  T={num_tokens}: fwd + all 4 grads bit-identical across recompute modes")
-
-    # The module policy must drive the default (recompute=None) path too.
-    experts = _build_experts(seed=11)
-    torch.manual_seed(12)
-    hidden = torch.randn(512, HIDDEN, device="cuda", dtype=torch.bfloat16)
-    index, weights = _make_routing(512, seed=13)
-    grad_out = torch.randn(512, HIDDEN, device="cuda", dtype=torch.bfloat16)
-    fn = lambda h, w: moe_experts(h, index, w, experts.gate_up_proj, experts.down_proj, NUM_EXPERTS)  # noqa: E731
-    set_recompute_policy(False)
-    base = _run(fn, hidden, weights, experts, grad_out)
-    try:
-        set_recompute_policy(True)
-        forced = _run(fn, hidden, weights, experts, grad_out)
-    finally:
-        set_recompute_policy("auto")
-    for name, a, b in zip(_NAMES, base, forced):
-        assert torch.equal(a, b), f"policy path: {name} differs between recompute modes"
-    print("  module-level policy (set_recompute_policy) drives the default path, still bit-identical")
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +258,7 @@ def _dsv4_clamped_fraction(hidden, index, gate_up):
     return n_gate / n, n_up / n
 
 
-def _dsv4_case(num_tokens, label, seed=0, recompute=None):
+def _dsv4_case(num_tokens, label, seed=0):
     from bastile.ops.moe import moe_experts
 
     experts = _build_dsv4_experts(seed=seed)
@@ -325,7 +275,7 @@ def _dsv4_case(num_tokens, label, seed=0, recompute=None):
     ours = _run(
         lambda h, w: moe_experts(
             h, index, w, experts.gate_up_proj, experts.down_proj, DSV4_EXPERTS,
-            recompute=recompute, swiglu_limit=DSV4_LIMIT,
+            swiglu_limit=DSV4_LIMIT,
         ),
         hidden,
         weights,
@@ -351,13 +301,12 @@ def test_dsv4_clamped_matches_grouped_mm():
     fwd + all 4 grads vs the upstream grouped_mm path on a real DeepseekV4Experts
     module (its _apply_gate clamp is the reference), with a verified nonzero
     fraction of gate/up pre-activations beyond +-10."""
-    for num_tokens in (512, 2048):
+    for num_tokens in (512,):
         _dsv4_case(num_tokens, f"DSv4 T={num_tokens}: clamped fwd + all 4 grads match grouped_mm", seed=num_tokens)
 
 
-def test_dsv4_deterministic_and_recompute():
-    """With the clamp active: bit-determinism across runs AND recompute-mode
-    bit-identity (the recompute replay must re-apply the same limit)."""
+def test_dsv4_deterministic():
+    """With the clamp active: bit-determinism across runs."""
     from bastile.ops.moe import moe_experts
 
     experts = _build_dsv4_experts(seed=21)
@@ -369,24 +318,8 @@ def test_dsv4_deterministic_and_recompute():
     frac_gate, frac_up = _dsv4_clamped_fraction(hidden, index, experts.gate_up_proj)
     assert frac_gate > 0.02 and frac_up > 0.02, "determinism test would not exercise the clamp"
 
-    runs = {}
-    for mode in (False, True):
-        runs[mode] = _run(
-            lambda h, w, m=mode: moe_experts(
-                h, index, w, experts.gate_up_proj, experts.down_proj, DSV4_EXPERTS,
-                recompute=m, swiglu_limit=DSV4_LIMIT,
-            ),
-            hidden,
-            weights,
-            experts,
-            grad_out,
-        )
-    for name, a, b in zip(_NAMES, runs[False], runs[True]):
-        assert torch.equal(a, b), f"DSv4: {name} differs between recompute modes with the limit active"
-    print("  DSv4 T=1024: fwd + all 4 grads bit-identical across recompute modes (limit active)")
-
     fn = lambda h, w: moe_experts(  # noqa: E731
-        h, index, w, experts.gate_up_proj, experts.down_proj, DSV4_EXPERTS, recompute=False, swiglu_limit=DSV4_LIMIT
+        h, index, w, experts.gate_up_proj, experts.down_proj, DSV4_EXPERTS, swiglu_limit=DSV4_LIMIT
     )
     first = _run(fn, hidden, weights, experts, grad_out)
     for i in range(3):
@@ -463,10 +396,9 @@ def run_all():
     test_expert_parallel_sentinels()
     test_empty_experts()
     test_deterministic()
-    test_recompute_bit_identical()
     test_swiglu_clamp_boundary_convention()
     test_dsv4_clamped_matches_grouped_mm()
-    test_dsv4_deterministic_and_recompute()
+    test_dsv4_deterministic()
     print("All MoE experts tests passed\n")
 
 

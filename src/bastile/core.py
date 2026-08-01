@@ -289,6 +289,11 @@ def _ensure_deepseek_v4_patches_registered() -> None:
             models=["deepseek_v4"],
         )
 
+    # Fused mHC hyper-connection patches (ops/hyper_connection.py) are staged
+    # but NOT registered yet: the final kernel revision fails to compile at
+    # small geometries (TileCompilerExecutionError, e.g. hc_mult=2 D=256).
+    # Re-enable once the compile issue is fixed and the smoke test is green.
+
     # RoPE deliberately NOT patched for deepseek_v4. V4's apply_rotary_pos_emb
     # is a single-tensor partial rotary: it rotates only the trailing
     # qk_rope_head_dim (64) of head_dim (512) channels, takes HALF-sized
@@ -578,7 +583,6 @@ def apply(
     rope: bool = True,
     fused_linear_cross_entropy: bool = True,
     moe_experts: bool = True,
-    moe_recompute: bool | str = "auto",
     model_type: str | None = None,
     **kwargs,
 ) -> list[str]:
@@ -591,11 +595,6 @@ def apply(
         rope: Whether to patch RoPE (default: True)
         fused_linear_cross_entropy: Whether to use fused linear + CE (default: True)
         moe_experts: Whether to route MoE expert dispatch through CuTile (default: True)
-        moe_recompute: MoE experts activation-recompute policy: True (always
-            drop the large forward activations and rebuild them in backward),
-            False (always save them), or "auto" (default: recompute once
-            num_tokens * top_k crosses a measured threshold; see
-            ops/moe/experts.py). Gradients are bit-identical either way.
         model_type: Optional model type filter (e.g., 'qwen3')
 
     Returns:
@@ -692,9 +691,6 @@ def apply(
 
     # Route MoE expert dispatch through the fused CuTile kernels
     if moe_experts and (model_type is None or model_type == "cohere2_moe"):
-        from .ops.moe import set_recompute_policy
-
-        set_recompute_policy(moe_recompute)
         applied += _apply_moe_experts_hook()
 
     # Warmup kernels to avoid JIT overhead during training
@@ -754,12 +750,6 @@ def reset(names: list[str] | None = None) -> list[str]:
                 ALL_EXPERTS_FUNCTIONS._global_mapping.pop("bastile", None)
                 logger.info(f"Reset patch: {name}")
                 reset_names.append(name)
-            except ImportError:
-                pass
-            try:
-                from .ops.moe import set_recompute_policy
-
-                set_recompute_policy("auto")
             except ImportError:
                 pass
             continue

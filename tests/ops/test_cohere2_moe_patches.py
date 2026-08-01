@@ -126,11 +126,10 @@ def test_patched_matches_unpatched():
 def test_gradient_checkpointing_composes():
     """HF gradient checkpointing must compose with the full bastile patch set.
 
-    Uses an 8-layer North-Mini model with MoE recompute FORCED on, so the HF
-    layer-level recompute nests around the MoE experts' own activation
-    recompute: forward under no_grad, checkpoint replay in backward, then the
-    experts backward re-runs its forward GEMMs again. Loss must be finite and
-    gradients must flow to embeddings, expert weights, and lm_head.
+    Uses an 8-layer North-Mini model: forward under no_grad, checkpoint replay
+    in backward, with the fused MoE experts path active throughout. Loss must
+    be finite and gradients must flow to embeddings, expert weights, and
+    lm_head.
     """
     import bastile
     from tests.benchmarks.e2e.north_mini_profile import make_north_mini_config
@@ -139,7 +138,7 @@ def test_gradient_checkpointing_composes():
     config.vocab_size = VOCAB
     config._attn_implementation = "sdpa"
 
-    bastile.apply(model_type="cohere2_moe", moe_recompute=True)
+    bastile.apply(model_type="cohere2_moe")
     try:
         from transformers.models.cohere2_moe.modeling_cohere2_moe import Cohere2MoeForCausalLM
 
@@ -167,7 +166,7 @@ def test_gradient_checkpointing_composes():
             assert torch.isfinite(g).all(), f"non-finite grad for {name} under grad ckpt"
             assert g.abs().sum() > 0, f"all-zero grad for {name} under grad ckpt"
         print(
-            f"  8L patched model + gradient_checkpointing_enable() + moe_recompute=True: "
+            f"  8L patched model + gradient_checkpointing_enable(): "
             f"loss={loss.item():.4f}, grads finite and nonzero ({len(grads)} params)"
         )
 
@@ -176,7 +175,7 @@ def test_gradient_checkpointing_composes():
     finally:
         bastile.reset()
 
-    print("✓ HF gradient checkpointing composes with bastile patches (incl. MoE recompute)")
+    print("✓ HF gradient checkpointing composes with bastile patches")
 
 
 def run_all():

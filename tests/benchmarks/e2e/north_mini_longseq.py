@@ -1,14 +1,11 @@
 """Long-sequence capability benchmark for North-Mini-Code (cohere2_moe).
 
 Batch size 1 (worst case), bf16, reduced layer count, walking sequence
-lengths up to 262144 across four phases:
+lengths up to 262144 across three phases:
 
-    pytorch      – unpatched HF (grouped_mm experts, materialised logits)
-    bastile      – bastile.apply(moe_recompute=False)
-    bastile_rc   – bastile.apply(moe_recompute=True): MoE experts drop their
-                   gateup/inter/down_out activations and rebuild them in
-                   backward (bit-identical gradients)
-    bastile_rc_ckpt – bastile_rc + HF gradient_checkpointing_enable()
+    pytorch       – unpatched HF (grouped_mm experts, materialised logits)
+    bastile       – bastile.apply()
+    bastile_ckpt  – bastile + HF gradient_checkpointing_enable()
 
 Each (phase, seq_len) cell records tokens/sec and peak GB; OOM is caught,
 memory is cleared, and the sweep continues. Once a phase OOMs it is skipped
@@ -32,18 +29,17 @@ from .north_mini_profile import make_north_mini_config
 DEFAULT_SEQ_LENS = "16384,32768,65536,131072,262144"
 
 
-def _apply_bastile(moe_recompute):
+def _apply_bastile():
     import bastile
 
-    bastile.apply(model_type="cohere2_moe", moe_recompute=moe_recompute)
+    bastile.apply(model_type="cohere2_moe")
 
 
 # phase_key -> (display name, patch fn or None, use HF gradient checkpointing)
 PHASES: dict[str, tuple[str, object | None, bool]] = {
     "pytorch": ("PyTorch", None, False),
-    "bastile": ("Bastile", lambda: _apply_bastile(False), False),
-    "bastile_rc": ("Bastile+recompute", lambda: _apply_bastile(True), False),
-    "bastile_rc_ckpt": ("Bastile+recompute+ckpt", lambda: _apply_bastile(True), True),
+    "bastile": ("Bastile", _apply_bastile, False),
+    "bastile_ckpt": ("Bastile+grad-ckpt", _apply_bastile, True),
 }
 
 
