@@ -7,10 +7,9 @@ inputs/seeds, and checks loss + parameter grads agree within bf16 tolerance.
 Also exercises the output_router_logits aux-loss path. Then resets and checks
 unpatched behavior is restored exactly.
 
-NOTE: apply() is called with moe_experts=False here. The routed-experts fused
-dispatcher (ops/moe) is owned by the MoE-kernels work stream and may be
-mid-flight adding clamp support; keeping the hook off makes this test
-independent of it. Re-enable at integration once the experts path lands.
+apply() includes the routed-experts fused path: the grouped_mm dispatcher
+routes DeepseekV4Experts through the CuTile kernels with its clamped-SwiGLU
+limit, so this test exercises the full patch set end to end.
 """
 
 import torch
@@ -135,8 +134,8 @@ def test_patched_matches_unpatched():
     del model
     torch.cuda.empty_cache()
 
-    # Patched: same seed -> identical weights. moe_experts=False: see module docstring.
-    applied = bastile.apply(model_type="deepseek_v4", moe_experts=False)
+    # Patched: same seed -> identical weights.
+    applied = bastile.apply(model_type="deepseek_v4")
     expected = {
         "rms_norm_deepseek_v4",
         "swiglu_deepseek_v4",
@@ -199,7 +198,7 @@ def test_aux_loss_path():
     torch.cuda.empty_cache()
     assert aux_ref is not None, "unpatched run produced no aux_loss"
 
-    bastile.apply(model_type="deepseek_v4", moe_experts=False)
+    bastile.apply(model_type="deepseek_v4")
     try:
         model = _build_model(config)
         loss_patched, grads_patched, aux_patched = _fwd_bwd(model, input_ids, labels, output_router_logits=True)

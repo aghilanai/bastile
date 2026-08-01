@@ -39,6 +39,8 @@ test:
 	uv run python3 -m tests.ops.test_rope_interleaved
 	uv run python3 -m tests.ops.test_cohere2_moe_patches
 	uv run python3 -m tests.ops.test_moe_experts
+	uv run python3 -m tests.ops.test_swiglu_clamped
+	uv run python3 -m tests.ops.test_deepseek_v4_patches
 
 # Kernel micro-benchmark: MoE experts (grouped_mm vs bastile fused kernels)
 bench-moe:

@@ -23,23 +23,45 @@ _lce_originals: dict[str, tuple[str, str, Any]] = {}
 _experts_originals: dict[str, Any] = {}
 
 
-def _moe_experts_module_compatible(module: Any) -> bool:
-    """True when the experts module matches the fused kernels' contract.
+_INCOMPATIBLE = object()  # sentinel: module cannot use the fused path
 
-    The CuTile path implements exactly the cohere2_moe-style geometry:
-    concatenated non-transposed [gate;up] weights, no biases, default SwiGLU
-    gating. Anything else falls back to the stock grouped_mm path.
-    """
+
+def _moe_experts_gate_limit(module: Any):
+    """Clamp limit for the module's gating: None (plain SwiGLU), a float
+    (DeepSeek-V4-style clamped SwiGLU), or _INCOMPATIBLE for custom gates the
+    fused kernels don't implement."""
     try:
         from transformers.integrations.moe import _default_apply_gate
     except ImportError:
-        return False
+        return _INCOMPATIBLE
+    apply_gate = type(module)._apply_gate
+    if apply_gate is _default_apply_gate:
+        return None
+    try:
+        from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
+
+        limit = getattr(module, "limit", None)
+        if apply_gate is DeepseekV4Experts._apply_gate and limit is not None and limit > 0:
+            return float(limit)
+    except ImportError:
+        pass
+    return _INCOMPATIBLE
+
+
+def _moe_experts_module_compatible(module: Any) -> bool:
+    """True when the experts module matches the fused kernels' contract.
+
+    The CuTile path implements the cohere2_moe/deepseek_v4 geometry:
+    concatenated non-transposed [gate;up] weights, no biases, SwiGLU gating
+    (plain or DeepSeek-V4 clamped). Anything else falls back to the stock
+    grouped_mm path.
+    """
     return (
         getattr(module, "has_gate", False)
         and not getattr(module, "has_bias", True)
         and not getattr(module, "is_transposed", True)
         and getattr(module, "is_concatenated", False)
-        and type(module)._apply_gate is _default_apply_gate
+        and _moe_experts_gate_limit(module) is not _INCOMPATIBLE
         and getattr(getattr(module, "config", None), "hidden_act", None) == "silu"
         and getattr(module, "gate_up_proj", None) is not None
         and module.gate_up_proj.dtype == torch.bfloat16
@@ -53,7 +75,13 @@ def _bastile_experts_forward(self, hidden_states, top_k_index, top_k_weights):
         from .ops.moe import moe_experts
 
         return moe_experts(
-            hidden_states, top_k_index, top_k_weights, self.gate_up_proj, self.down_proj, self.num_experts
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            self.gate_up_proj,
+            self.down_proj,
+            self.num_experts,
+            swiglu_limit=_moe_experts_gate_limit(self),
         )
     original = _experts_originals.get("moe_experts_grouped_mm")
     if original is None:  # not installed (direct call) — use the live upstream fn

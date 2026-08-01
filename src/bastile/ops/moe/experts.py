@@ -54,6 +54,7 @@ from ..utils import next_power_of_2
 from .routing import build_routing
 
 ConstInt = ct.Constant[int]
+ConstFloat = ct.Constant[float]
 PAD_ZERO = ct.PaddingMode.ZERO
 _RM_APPROX = _RMd.APPROX
 _INV_LOG2 = 1.4426950408889634  # 1 / ln(2): sigmoid via exp2 (SFU-native on Blackwell)
@@ -200,12 +201,20 @@ def _swiglu_fwd(
     I_TILES: ConstInt,  # I // TILE_N
     TILE_M: ConstInt,
     TILE_N: ConstInt,
+    HAS_LIMIT: ConstInt,  # compile-time switch: 0 keeps the plain SwiGLU codegen
+    LIMIT: ConstFloat,  # clamp bound (only read when HAS_LIMIT != 0)
 ):
     """inter = silu(gate) * up in fp32. Hole rows are 0 -> silu(0) * 0 = 0.
 
     Fast-math sigmoid (exp2 + approx reciprocal + flush-to-zero, like the
     house swiglu forward): 15% faster here and bit-identical after the bf16
     round. The backward pass keeps exact math, also like the house kernel.
+
+    HAS_LIMIT enables DeepSeek-V4's clamped SwiGLU (gate.clamp(max=LIMIT),
+    up.clamp(-LIMIT, LIMIT) before silu(gate) * up). It is a compile-time
+    constant, so the HAS_LIMIT == 0 specialization generates the exact same
+    code as before the switch existed. LIMIT > 0 keeps holes exact zeros
+    (clamp(0) == 0 -> silu(0) * 0 = 0).
     """
     m_blk = ct.bid(0)
     n_blk = ct.bid(1)
@@ -213,6 +222,9 @@ def _swiglu_fwd(
     u = ct.astype(
         ct.load(gateup, index=(m_blk, n_blk + I_TILES), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO), ct.float32
     )
+    if HAS_LIMIT:
+        g = ct.minimum(g, LIMIT)
+        u = ct.minimum(ct.maximum(u, -LIMIT), LIMIT)
     den = ct.add(1.0, ct.exp2(ct.mul(g, -_INV_LOG2, flush_to_zero=True)), flush_to_zero=True)
     sig = ct.truediv(1.0, den, flush_to_zero=True, rounding_mode=_RM_APPROX)
     silu_up = ct.mul(ct.mul(g, sig, flush_to_zero=True), u, flush_to_zero=True)
@@ -466,6 +478,8 @@ def _swiglu_bwd(
     I_TILES: ConstInt,  # I // TILE_N
     TILE_M: ConstInt,
     TILE_N: ConstInt,
+    HAS_LIMIT: ConstInt,  # compile-time switch: 0 keeps the plain SwiGLU codegen
+    LIMIT: ConstFloat,  # clamp bound (only read when HAS_LIMIT != 0)
 ):
     """SwiGLU backward, exact math like the house swiglu backward kernel:
 
@@ -475,6 +489,14 @@ def _swiglu_bwd(
     The grid's n dimension spans 2 * I_TILES: the first half of the blocks
     writes the d_gate columns, the second half the d_up columns — one store
     per block (dual distant-column stores measured 3x slower).
+
+    HAS_LIMIT enables the clamped-SwiGLU backward. The silu/mul factors are
+    evaluated at the CLAMPED g/u, and each output is additionally masked by
+    torch.clamp's autograd convention (verified against autograd): the
+    gradient passes where the input is within bounds INCLUSIVE of the bound
+    itself (g <= LIMIT; -LIMIT <= u <= LIMIT) and is exactly zero outside.
+    The bf16 -> fp32 conversion of g/u is exact, so the comparisons match
+    what torch.clamp sees in bf16 bit for bit.
     """
     m_blk = ct.bid(0)
     n_blk = ct.bid(1)
@@ -486,19 +508,38 @@ def _swiglu_bwd(
         u = ct.astype(
             ct.load(gateup, index=(m_blk, n_blk + I_TILES), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO), ct.float32
         )
-        sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-g)))
-        ct.store(
-            d_gateup,
-            index=(m_blk, n_blk),
-            tile=ct.astype(di * u * (sig * (1.0 + g * (1.0 - sig))), d_gateup.dtype),
-            allow_tma=False,
-        )
+        if HAS_LIMIT:
+            gc = ct.minimum(g, LIMIT)
+            uc = ct.minimum(ct.maximum(u, -LIMIT), LIMIT)
+            sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-gc)))
+            d_gate = di * uc * (sig * (1.0 + gc * (1.0 - sig)))
+            d_gate = ct.where(ct.less_equal(g, ct.full((TILE_M, TILE_N), LIMIT, dtype=ct.float32)), d_gate, 0.0)
+            ct.store(d_gateup, index=(m_blk, n_blk), tile=ct.astype(d_gate, d_gateup.dtype), allow_tma=False)
+        else:
+            sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-g)))
+            ct.store(
+                d_gateup,
+                index=(m_blk, n_blk),
+                tile=ct.astype(di * u * (sig * (1.0 + g * (1.0 - sig))), d_gateup.dtype),
+                allow_tma=False,
+            )
     else:
         nb = n_blk - I_TILES
         di = ct.astype(ct.load(d_inter, index=(m_blk, nb), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO), ct.float32)
         g = ct.astype(ct.load(gateup, index=(m_blk, nb), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO), ct.float32)
-        sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-g)))
-        ct.store(d_gateup, index=(m_blk, n_blk), tile=ct.astype(di * (g * sig), d_gateup.dtype), allow_tma=False)
+        if HAS_LIMIT:
+            u = ct.astype(
+                ct.load(gateup, index=(m_blk, n_blk), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO), ct.float32
+            )
+            gc = ct.minimum(g, LIMIT)
+            sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-gc)))
+            lim = ct.full((TILE_M, TILE_N), LIMIT, dtype=ct.float32)
+            in_bounds = ct.greater_equal(u, -lim) & ct.less_equal(u, lim)
+            d_up = ct.where(in_bounds, di * (gc * sig), 0.0)
+            ct.store(d_gateup, index=(m_blk, n_blk), tile=ct.astype(d_up, d_gateup.dtype), allow_tma=False)
+        else:
+            sig = ct.truediv(1.0, ct.add(1.0, ct.exp(-g)))
+            ct.store(d_gateup, index=(m_blk, n_blk), tile=ct.astype(di * (g * sig), d_gateup.dtype), allow_tma=False)
 
 
 @ct.kernel
@@ -661,12 +702,15 @@ def _forward_gemms(
     num_experts: int,
     hidden_dim: int,
     inter_dim: int,
+    swiglu_limit: float | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Run F1 (gather gate_up GEMM) -> SW (SwiGLU fwd) -> F2 (down GEMM).
 
     Shared by forward and by the recompute path in backward. Every kernel is
     deterministic and the autotune choice is cached per shape bucket, so a
     second invocation on the same inputs rebuilds bit-identical buffers.
+    ``swiglu_limit`` enables the clamped SwiGLU (DeepSeek-V4); the recompute
+    replay passes the same limit, so the rebuilt buffers stay bit-identical.
     """
     device = hidden_c.device
     wdtype = gate_up_proj.dtype
@@ -708,11 +752,13 @@ def _forward_gemms(
         )
 
     _run_f1(autotune("moe_f1_gateup", shape_key, _F1_CANDIDATES, _run_f1))
+    has_limit = int(swiglu_limit is not None)
+    limit = float(swiglu_limit) if swiglu_limit is not None else 0.0
     ct.launch(
         stream,
         (s_pad // _SWI_TM, inter_dim // _SWI_TN),
         _swiglu_fwd,
-        (gateup, inter, inter_dim // _SWI_TN, _SWI_TM, _SWI_TN),
+        (gateup, inter, inter_dim // _SWI_TN, _SWI_TM, _SWI_TN, has_limit, limit),
     )
     f2_n = _cdiv(hidden_dim, 2 * _F2_TN)
 
@@ -755,6 +801,7 @@ class MoEExpertsFunction(torch.autograd.Function):
         down_proj: Tensor,
         num_experts: int,
         recompute: bool = False,
+        swiglu_limit: float | None = None,
     ) -> Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         top_k = top_k_index.size(-1)
@@ -781,6 +828,7 @@ class MoEExpertsFunction(torch.autograd.Function):
             num_experts=num_experts,
             hidden_dim=hidden_dim,
             inter_dim=inter_dim,
+            swiglu_limit=swiglu_limit,
         )
 
         out = torch.empty(num_tokens, hidden_dim, device=device, dtype=hidden_states.dtype)
@@ -811,6 +859,7 @@ class MoEExpertsFunction(torch.autograd.Function):
             saved += [gateup, inter, down_out]
         ctx.save_for_backward(*saved)
         ctx.recompute = recompute
+        ctx.swiglu_limit = swiglu_limit
         ctx.dims = (num_tokens, top_k, hidden_dim, inter_dim, num_experts, tile_m, s_pad)
         ctx.weights_dtype = top_k_weights.dtype
         return out
@@ -831,6 +880,7 @@ class MoEExpertsFunction(torch.autograd.Function):
         ) = ctx.saved_tensors
         num_tokens, top_k, hidden_dim, inter_dim, num_experts, tile_m, s_pad = ctx.dims
         s = num_tokens * top_k
+        swiglu_limit = ctx.swiglu_limit
 
         if ctx.recompute:
             # Rebuild the forward activations from the saved routing plan.
@@ -849,6 +899,7 @@ class MoEExpertsFunction(torch.autograd.Function):
                 num_experts=num_experts,
                 hidden_dim=hidden_dim,
                 inter_dim=inter_dim,
+                swiglu_limit=swiglu_limit,
             )
         else:
             gateup, inter, down_out = acts
@@ -908,11 +959,13 @@ class MoEExpertsFunction(torch.autograd.Function):
             )
 
         _run_b2(autotune("moe_b2_down_dgrad", shape_key, _B2_CANDIDATES, _run_b2))
+        has_limit = int(swiglu_limit is not None)
+        limit = float(swiglu_limit) if swiglu_limit is not None else 0.0
         ct.launch(
             stream,
             (s_pad // _SWI_TM, 2 * (inter_dim // _SWI_TN)),
             _swiglu_bwd,
-            (d_inter, gateup, d_gateup, inter_dim // _SWI_TN, _SWI_TM, _SWI_TN),
+            (d_inter, gateup, d_gateup, inter_dim // _SWI_TN, _SWI_TM, _SWI_TN, has_limit, limit),
         )
         b3_n = _cdiv(hidden_dim, 2 * _B3_TN)
 
@@ -954,7 +1007,7 @@ class MoEExpertsFunction(torch.autograd.Function):
         d_down_proj = torch.nn.functional.grouped_mm(d_down_out.t(), inter, offs=offsets_padded)
 
         d_top_k_weights = dw_router_flat.view(num_tokens, top_k).to(ctx.weights_dtype)
-        return d_hidden, None, d_top_k_weights, d_gate_up_proj, d_down_proj, None, None
+        return d_hidden, None, d_top_k_weights, d_gate_up_proj, d_down_proj, None, None, None
 
 
 def moe_experts(
@@ -965,6 +1018,7 @@ def moe_experts(
     down_proj: Tensor,
     num_experts: int,
     recompute: bool | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """Fused MoE expert block: y[t] = sum_j w[t,j] * SwiGLU-MLP_{e(t,j)}(x[t]).
 
@@ -984,8 +1038,14 @@ def moe_experts(
             (all kernels are deterministic); costs roughly one extra forward's
             GEMM time in backward. None (default) defers to the module policy
             set via ``set_recompute_policy`` / ``bastile.apply(moe_recompute=...)``.
+        swiglu_limit: clamp bound of DeepSeek-V4's clamped SwiGLU
+            (``gate.clamp(max=limit)``, ``up.clamp(-limit, limit)`` before
+            ``silu(gate) * up``). ``None`` (default) keeps the plain SwiGLU and
+            generates the exact pre-existing kernel code. The backward matches
+            torch.clamp autograd semantics exactly (gradient passes at the
+            boundary, zero strictly beyond it).
     """
     resolved = _resolve_recompute(recompute, hidden_states.shape[0] * top_k_index.size(-1))
     return MoEExpertsFunction.apply(
-        hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, num_experts, resolved
+        hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj, num_experts, resolved, swiglu_limit
     )
