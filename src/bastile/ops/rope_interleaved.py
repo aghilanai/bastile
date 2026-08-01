@@ -11,10 +11,15 @@ rotation pairs:
     out[2i]     = x[2i]     * cos_i - x[2i + 1] * sin_i
     out[2i + 1] = x[2i + 1] * cos_i + x[2i]     * sin_i
 
-The kernel views the head dim as (half, 2), loads the even/odd lanes as two
-(heads, half) tiles, and only reads the even lanes of cos/sin (they are
-pairwise duplicated). Like upstream, the rotation is computed in float32 and
-cast back to the input dtype. One launch handles q and k together.
+The kernel loads each (heads, head_dim) row as one fully contiguous tile and
+splits even/odd lanes in registers (ct.extract on a (heads, half, 2) view of
+the tile), then re-interleaves with ct.cat before one contiguous store. This
+avoids the stride-2 global loads/stores of the naive layout (ncu: 77us ->
+47us at B=1 T=8192 q32h/k4h D=128 on GB200; the op is DRAM-latency bound, so
+occupancy=8 is requested to keep more loads in flight). Only the even lanes
+of cos/sin are used (they are pairwise duplicated). Like upstream, the
+rotation is computed in float32 and cast back to the input dtype. One launch
+handles q and k together.
 
 The backward pass is a rotation by -theta of the output grads
 (dq = dq_out * cos - rotate_half(dq_out) * sin), i.e. the forward kernel with
@@ -30,7 +35,7 @@ ConstInt = ct.Constant[int]
 PAD_ZERO = ct.PaddingMode.ZERO
 
 
-@ct.kernel
+@ct.kernel(occupancy=8)
 def _rope_interleaved_kernel(
     q,
     k,
@@ -46,118 +51,106 @@ def _rope_interleaved_kernel(
 ):
     """Rotate interleaved lane pairs of q and k by (cos, sin) in fp32.
 
-    q/k/q_out/k_out are viewed as (B, H, T, half, 2); cos/sin as
-    (B_cos, T, half, 2). Pass -sin for the inverse rotation (backward).
+    q/k/q_out/k_out are (B, H, T, D); cos/sin are (B_cos, T, D). Each block
+    handles one (batch, t) row: the full D extent is loaded contiguously and
+    the even/odd lanes are separated in registers (ct.extract) instead of via
+    stride-2 global accesses. Pass -sin for the inverse rotation (backward).
     """
     bid = ct.bid(0)
     batch_idx = bid // seq_len
     row_idx = bid % seq_len
     cos_batch_idx = 0 if cos_bs == 1 else batch_idx
+    TILE_D: ConstInt = TILE_HALF * 2
 
-    # cos/sin rows are pairwise duplicated -> load the even lanes only.
-    c = ct.astype(
+    # cos/sin lanes are pairwise duplicated -> keep the even lanes only.
+    cs = ct.astype(
         ct.load(
             cos,
-            index=(cos_batch_idx, row_idx, 0, 0),
-            shape=(1, 1, TILE_HALF, 1),
+            index=(cos_batch_idx, row_idx, 0),
+            shape=(1, 1, TILE_D),
             padding_mode=PAD_ZERO,
         ),
         ct.float32,
-    ).reshape((1, TILE_HALF))
-    s = ct.astype(
+    ).reshape((1, TILE_HALF, 2))
+    sn = ct.astype(
         ct.load(
             sin,
-            index=(cos_batch_idx, row_idx, 0, 0),
-            shape=(1, 1, TILE_HALF, 1),
+            index=(cos_batch_idx, row_idx, 0),
+            shape=(1, 1, TILE_D),
             padding_mode=PAD_ZERO,
         ),
         ct.float32,
-    ).reshape((1, TILE_HALF))
+    ).reshape((1, TILE_HALF, 2))
+    c = ct.extract(cs, (0, 0, 0), (1, TILE_HALF, 1))
+    s = ct.extract(sn, (0, 0, 0), (1, TILE_HALF, 1))
 
-    qe = ct.astype(
+    qt = ct.astype(
         ct.load(
             q,
-            index=(batch_idx, 0, row_idx, 0, 0),
-            shape=(1, TILE_QH, 1, TILE_HALF, 1),
+            index=(batch_idx, 0, row_idx, 0),
+            shape=(1, TILE_QH, 1, TILE_D),
             padding_mode=PAD_ZERO,
         ),
         ct.float32,
-    ).reshape((TILE_QH, TILE_HALF))
-    qo = ct.astype(
-        ct.load(
-            q,
-            index=(batch_idx, 0, row_idx, 0, 1),
-            shape=(1, TILE_QH, 1, TILE_HALF, 1),
-            padding_mode=PAD_ZERO,
-        ),
-        ct.float32,
-    ).reshape((TILE_QH, TILE_HALF))
-
+    ).reshape((TILE_QH, TILE_HALF, 2))
+    qe = ct.extract(qt, (0, 0, 0), (TILE_QH, TILE_HALF, 1))
+    qo = ct.extract(qt, (0, 0, 1), (TILE_QH, TILE_HALF, 1))
+    q_res = ct.cat((qe * c - qo * s, qo * c + qe * s), axis=2)
     ct.store(
         q_out,
-        index=(batch_idx, 0, row_idx, 0, 0),
-        tile=ct.astype(qe * c - qo * s, q_out.dtype).reshape((1, TILE_QH, 1, TILE_HALF, 1)),
-    )
-    ct.store(
-        q_out,
-        index=(batch_idx, 0, row_idx, 0, 1),
-        tile=ct.astype(qo * c + qe * s, q_out.dtype).reshape((1, TILE_QH, 1, TILE_HALF, 1)),
+        index=(batch_idx, 0, row_idx, 0),
+        tile=ct.astype(q_res, q_out.dtype).reshape((1, TILE_QH, 1, TILE_D)),
     )
 
-    ke = ct.astype(
+    kt = ct.astype(
         ct.load(
             k,
-            index=(batch_idx, 0, row_idx, 0, 0),
-            shape=(1, TILE_KH, 1, TILE_HALF, 1),
+            index=(batch_idx, 0, row_idx, 0),
+            shape=(1, TILE_KH, 1, TILE_D),
             padding_mode=PAD_ZERO,
         ),
         ct.float32,
-    ).reshape((TILE_KH, TILE_HALF))
-    ko = ct.astype(
-        ct.load(
-            k,
-            index=(batch_idx, 0, row_idx, 0, 1),
-            shape=(1, TILE_KH, 1, TILE_HALF, 1),
-            padding_mode=PAD_ZERO,
-        ),
-        ct.float32,
-    ).reshape((TILE_KH, TILE_HALF))
-
+    ).reshape((TILE_KH, TILE_HALF, 2))
+    ke = ct.extract(kt, (0, 0, 0), (TILE_KH, TILE_HALF, 1))
+    ko = ct.extract(kt, (0, 0, 1), (TILE_KH, TILE_HALF, 1))
+    k_res = ct.cat((ke * c - ko * s, ko * c + ke * s), axis=2)
     ct.store(
         k_out,
-        index=(batch_idx, 0, row_idx, 0, 0),
-        tile=ct.astype(ke * c - ko * s, k_out.dtype).reshape((1, TILE_KH, 1, TILE_HALF, 1)),
-    )
-    ct.store(
-        k_out,
-        index=(batch_idx, 0, row_idx, 0, 1),
-        tile=ct.astype(ko * c + ke * s, k_out.dtype).reshape((1, TILE_KH, 1, TILE_HALF, 1)),
+        index=(batch_idx, 0, row_idx, 0),
+        tile=ct.astype(k_res, k_out.dtype).reshape((1, TILE_KH, 1, TILE_D)),
     )
 
 
 def _launch(q, k, cos, sin):
-    """View tensors as lane pairs, launch the kernel, return new q/k tensors."""
+    """Launch the kernel over (B * T) rows, return new q/k tensors."""
     batch_size, n_q_head, seq_len, head_dim = q.shape
     n_kv_head = k.shape[1]
     half = head_dim // 2
 
-    q5 = q.reshape(batch_size, n_q_head, seq_len, half, 2)
-    k5 = k.reshape(batch_size, n_kv_head, seq_len, half, 2)
-    cos4 = cos.reshape(cos.shape[0], seq_len, half, 2)
-    sin4 = sin.reshape(sin.shape[0], seq_len, half, 2)
-
-    q_out = torch.empty((batch_size, n_q_head, seq_len, half, 2), dtype=q.dtype, device=q.device)
-    k_out = torch.empty((batch_size, n_kv_head, seq_len, half, 2), dtype=k.dtype, device=k.device)
+    # cuTile loads handle strided tensors, so the transposed (B, H, T, D)
+    # views Cohere passes (BTHD storage) are consumed directly — no
+    # .contiguous() copy (130us -> 45us for the transposed path at B=1
+    # T=8192 q32h/k4h D=128). Only truly exotic layouts (innermost dim not
+    # dense) are copied first; that copy is private, so the kernel may then
+    # rotate it in place (aliasing in==out is safe: each block stores exactly
+    # the tile it loaded), skipping the cold output buffer's write-allocate
+    # traffic (47us -> 25us).
+    q_c = q if q.stride(-1) == 1 else q.contiguous()
+    k_c = k if k.stride(-1) == 1 else k.contiguous()
+    q_out = q_c if q_c is not q else torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    k_out = k_c if k_c is not k else torch.empty(k.shape, dtype=k.dtype, device=k.device)
+    q = q_c
+    k = k_c
 
     ct.launch(
         torch.cuda.current_stream(),
         (batch_size * seq_len, 1, 1),
         _rope_interleaved_kernel,
         (
-            q5,
-            k5,
-            cos4,
-            sin4,
+            q,
+            k,
+            cos,
+            sin,
             q_out,
             k_out,
             cos.shape[0],
@@ -167,10 +160,7 @@ def _launch(q, k, cos, sin):
             next_power_of_2(half),
         ),
     )
-    return (
-        q_out.view(batch_size, n_q_head, seq_len, head_dim),
-        k_out.view(batch_size, n_kv_head, seq_len, head_dim),
-    )
+    return q_out, k_out
 
 
 class InterleavedRoPEFunction(torch.autograd.Function):

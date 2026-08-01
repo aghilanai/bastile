@@ -125,9 +125,13 @@ def _ce_cutile(logits_chunk: Tensor, target_chunk: Tensor, loss_chunk: Tensor, i
     target_logits[~valid] = 0.0
 
     # Launch CuTile kernel: 2-pass online softmax → loss + probs
-    TILE_V = 4096
+    # ncu (GB200, M=4096, V=262144): the kernel is DRAM-latency bound — the
+    # per-row gather keeps too few loads in flight (56% DRAM SOL, 24% achieved
+    # occupancy at TILE_V=4096 / grid=4*SMs). A 16K column tile plus one block
+    # per row raises DRAM SOL to ~85% (1428us -> 935us at M=4096).
+    TILE_V = 16384
     sms = get_sm_count()
-    grid = (min(sms * 4, M),)
+    grid = (min(sms * 16, M),)
     ct.launch(
         torch.cuda.current_stream(),
         grid,

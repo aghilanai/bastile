@@ -39,42 +39,54 @@ def _rms_fwd(X, W, Y, Rstd, TILE_M: ConstInt, TILE_N: ConstInt, eps: ConstFloat,
         ct.store(Y, index=(i, 0), tile=ct.astype(xr * w, X.dtype), allow_tma=False, latency=3)
 
 
-@ct.kernel(occupancy=1)
-def _rms_bwd(dx, dy, x, weight, Rstd, dw_partial, TILE_M: ConstInt, TILE_N: ConstInt, DOWNCAST: ConstInt):
-    bid = ct.bid(0)
-    M, N = x.shape[0], x.shape[1]
-    blocks = ct.num_blocks(0)
-    upper = (M + TILE_M - 1) // TILE_M
+def _make_rms_bwd(occupancy: int):
+    @ct.kernel(occupancy=occupancy)
+    def _rms_bwd(dx, dy, x, weight, Rstd, dw_partial, TILE_M: ConstInt, TILE_N: ConstInt, DOWNCAST: ConstInt):
+        bid = ct.bid(0)
+        M, N = x.shape[0], x.shape[1]
+        blocks = ct.num_blocks(0)
+        upper = (M + TILE_M - 1) // TILE_M
 
-    w = ct.astype(ct.load(weight, index=(0,), shape=(TILE_N,), padding_mode=PAD_ZERO), ct.float32)
-    w = ct.reshape(w, (1, TILE_N))
-    rcp = ct.full((TILE_M, 1), 1.0 / N, dtype=ct.float32)
-    dw_acc = ct.full((1, TILE_N), 0.0, dtype=ct.float32)
+        w = ct.astype(ct.load(weight, index=(0,), shape=(TILE_N,), padding_mode=PAD_ZERO), ct.float32)
+        w = ct.reshape(w, (1, TILE_N))
+        rcp = ct.full((TILE_M, 1), 1.0 / N, dtype=ct.float32)
+        dw_acc = ct.full((1, TILE_N), 0.0, dtype=ct.float32)
 
-    for i in range(bid, upper, blocks):
-        xt = ct.astype(
-            ct.load(x, index=(i, 0), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO, latency=10),
-            ct.float32,
-        )
-        dyt = ct.astype(
-            ct.load(dy, index=(i, 0), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO, latency=10),
-            ct.float32,
-        )
-        r = ct.reshape(
-            ct.load(Rstd, index=(i,), shape=(TILE_M,), padding_mode=PAD_ZERO),
-            (TILE_M, 1),
-        )
-        xhat = xt * r
-        wdy = dyt * w
-        c = ct.sum(xhat * wdy, axis=1, keepdims=True) * rcp
-        ct.store(dx, index=(i, 0), tile=ct.astype((wdy - xhat * c) * r, dx.dtype), allow_tma=False, latency=3)
-        if DOWNCAST == 1:
-            # dw uses the rounded x_hat that the forward actually multiplied by w.
-            dw_acc = dw_acc + ct.sum(dyt * ct.astype(ct.astype(xhat, x.dtype), ct.float32), axis=0, keepdims=True)
-        else:
-            dw_acc = dw_acc + ct.sum(dyt * xhat, axis=0, keepdims=True)
+        for i in range(bid, upper, blocks):
+            xt = ct.astype(
+                ct.load(x, index=(i, 0), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO, latency=10),
+                ct.float32,
+            )
+            dyt = ct.astype(
+                ct.load(dy, index=(i, 0), shape=(TILE_M, TILE_N), padding_mode=PAD_ZERO, latency=10),
+                ct.float32,
+            )
+            r = ct.reshape(
+                ct.load(Rstd, index=(i,), shape=(TILE_M,), padding_mode=PAD_ZERO),
+                (TILE_M, 1),
+            )
+            xhat = xt * r
+            wdy = dyt * w
+            c = ct.sum(xhat * wdy, axis=1, keepdims=True) * rcp
+            ct.store(dx, index=(i, 0), tile=ct.astype((wdy - xhat * c) * r, dx.dtype), allow_tma=False, latency=3)
+            if DOWNCAST == 1:
+                # dw uses the rounded x_hat that the forward actually multiplied by w.
+                dw_acc = dw_acc + ct.sum(dyt * ct.astype(ct.astype(xhat, x.dtype), ct.float32), axis=0, keepdims=True)
+            else:
+                dw_acc = dw_acc + ct.sum(dyt * xhat, axis=0, keepdims=True)
 
-    ct.store(dw_partial, index=(bid, 0), tile=dw_acc, allow_tma=False)
+        ct.store(dw_partial, index=(bid, 0), tile=dw_acc, allow_tma=False)
+
+    return _rms_bwd
+
+
+_rms_bwd = _make_rms_bwd(occupancy=1)
+# ncu (GB200, M=16384, N=2048): the occupancy=1 persistent bwd is DRAM-latency
+# bound (43% DRAM SOL, 14% achieved occupancy). Two blocks per SM with twice
+# the grid raises it to ~6 TB/s (44.5us -> 32.7us; dx stays bit-exact, dw only
+# changes fp32 partial-sum order). Only used for TILE_N <= 2048 — larger tiles
+# are register/smem heavy and were not validated for the 2-block variant.
+_rms_bwd_occ2 = _make_rms_bwd(occupancy=2)
 
 
 _fwd_cfg: dict = {}  # (M, N, dtype) -> (tile_m, tile_n, grid)
@@ -104,8 +116,10 @@ def _bwd_tiles(M, N):
     else:
         tm = 1
     sms = get_sm_count()
+    # occupancy=2 kernel (TILE_N <= 2048 only): run two blocks per SM.
+    blocks_per_sm = 2 if T <= 2048 else 1
     tiles = (M + tm - 1) // tm
-    g = min(sms, tiles)
+    g = min(sms * blocks_per_sm, tiles)
     if tiles <= 64:
         g = min(g, 32)
     return (tm, T, g, N)
@@ -156,7 +170,8 @@ class CuTileRMSNormFunction(torch.autograd.Function):
         stream = torch.cuda.current_stream()
         dx = torch.empty_like(x2)
         dwp = torch.empty((g, T), device=x.device, dtype=torch.float32)
-        ct.launch(stream, (g,), _rms_bwd, (dx, dy2, x2, weight, rstd, dwp, tm, T, ctx.downcast))
+        kernel = _rms_bwd_occ2 if T <= 2048 else _rms_bwd
+        ct.launch(stream, (g,), kernel, (dx, dy2, x2, weight, rstd, dwp, tm, T, ctx.downcast))
 
         dw = dwp.sum(0)
         if No != T:

@@ -15,9 +15,12 @@ import torch.nn as nn
 from cuda.tile._numeric_semantics import RoundingMode as RMd
 
 from ..registry import register_patch
-from .utils import next_power_of_2
 
 ConstInt = ct.Constant[int]
+
+# Chunk size for the flattened elementwise kernels. 1024 beat 2048/4096/8192
+# for both fwd and bwd at North-Mini shapes (16384x768 and 16384x2048, GB200).
+_FLAT_TILE = 1024
 
 
 @ct.kernel
@@ -29,14 +32,18 @@ def swiglu_forward_kernel(
 ):
     """SwiGLU forward: silu(gate) * up using gather/scatter.
 
-    Each block processes one row. Uses flush_to_zero and approximate
-    reciprocal for fast sigmoid computation on Blackwell.
+    SwiGLU is purely elementwise, so the tensors are flattened to 1D and each
+    block processes one TILE_SIZE chunk. This keeps every lane useful for any
+    hidden size (the old per-row variant wasted 25% of lanes at 768 cols) and
+    coalesces perfectly (ncu: 17.8us -> 9.1us fwd at 16384x768 bf16 on GB200).
+    Uses flush_to_zero and approximate reciprocal for fast sigmoid on
+    Blackwell.
     """
     bid = ct.bid(0)
-    offsets = ct.arange(TILE_SIZE, dtype=ct.int32)
+    offsets = ct.add(ct.full((TILE_SIZE,), bid * TILE_SIZE, dtype=ct.int32), ct.arange(TILE_SIZE, dtype=ct.int32))
 
-    gate_tile = ct.gather(gate, (bid, offsets), check_bounds=True, padding_value=0.0)
-    up_tile = ct.gather(up, (bid, offsets), check_bounds=True, padding_value=0.0)
+    gate_tile = ct.gather(gate, (offsets,), check_bounds=True, padding_value=0.0)
+    up_tile = ct.gather(up, (offsets,), check_bounds=True, padding_value=0.0)
 
     # Compute sigmoid in float32 for numerical stability
     gate_f32 = ct.astype(gate_tile, ct.float32)
@@ -47,7 +54,7 @@ def swiglu_forward_kernel(
     silu_gate = ct.mul(gate_f32, sig, flush_to_zero=True)
     result = ct.astype(silu_gate, gate.dtype) * up_tile
 
-    ct.scatter(output, (bid, offsets), result, check_bounds=True)
+    ct.scatter(output, (offsets,), result, check_bounds=True)
 
 
 @ct.kernel
@@ -63,13 +70,15 @@ def swiglu_backward_kernel(
 
     d(silu(g)*u)/dg = u * sigmoid(g) * (1 + g * (1 - sigmoid(g)))
     d(silu(g)*u)/du = silu(g)
+
+    Flat 1D layout — each block handles one TILE_SIZE chunk (see forward).
     """
     bid = ct.bid(0)
-    offsets = ct.arange(TILE_SIZE, dtype=ct.int32)
+    offsets = ct.add(ct.full((TILE_SIZE,), bid * TILE_SIZE, dtype=ct.int32), ct.arange(TILE_SIZE, dtype=ct.int32))
 
-    dy_tile = ct.gather(grad_output, (bid, offsets), check_bounds=True, padding_value=0.0)
-    gate_tile = ct.gather(gate, (bid, offsets), check_bounds=True, padding_value=0.0)
-    up_tile = ct.gather(up, (bid, offsets), check_bounds=True, padding_value=0.0)
+    dy_tile = ct.gather(grad_output, (offsets,), check_bounds=True, padding_value=0.0)
+    gate_tile = ct.gather(gate, (offsets,), check_bounds=True, padding_value=0.0)
+    up_tile = ct.gather(up, (offsets,), check_bounds=True, padding_value=0.0)
 
     # Compute in float32
     dy_f32 = ct.astype(dy_tile, ct.float32)
@@ -86,8 +95,8 @@ def swiglu_backward_kernel(
     dg = ct.astype(dy_f32 * dsilu_dgate * up_f32, grad_output.dtype)
     du = ct.astype(dy_f32 * silu_g, grad_output.dtype)
 
-    ct.scatter(grad_gate, (bid, offsets), dg, check_bounds=True)
-    ct.scatter(grad_up, (bid, offsets), du, check_bounds=True)
+    ct.scatter(grad_gate, (offsets,), dg, check_bounds=True)
+    ct.scatter(grad_up, (offsets,), du, check_bounds=True)
 
 
 def swiglu_forward_cutile(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -98,14 +107,13 @@ def swiglu_forward_cutile(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     SM-aware tile sizing.
     """
     ori_shape = gate.shape
-    n_cols = ori_shape[-1]
-    gate = gate.view(-1, n_cols)
-    up = up.view(-1, n_cols)
+    gate = gate.contiguous().view(-1)
+    up = up.contiguous().view(-1)
     output = torch.empty_like(gate)
-    n_rows = gate.shape[0]
+    total = gate.numel()
 
-    TILE_SIZE = next_power_of_2(n_cols)
-    grid = (n_rows,)
+    TILE_SIZE = _FLAT_TILE
+    grid = ((total + TILE_SIZE - 1) // TILE_SIZE,)
 
     ct.launch(
         torch.cuda.current_stream(),
@@ -124,17 +132,16 @@ def swiglu_backward_cutile(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CuTile-accelerated SwiGLU backward."""
     ori_shape = grad_output.shape
-    n_cols = ori_shape[-1]
-    grad_output = grad_output.reshape(-1, n_cols).contiguous()
-    gate = gate.reshape(-1, n_cols).contiguous()
-    up = up.reshape(-1, n_cols).contiguous()
+    grad_output = grad_output.contiguous().view(-1)
+    gate = gate.contiguous().view(-1)
+    up = up.contiguous().view(-1)
 
     grad_gate = torch.empty_like(gate)
     grad_up = torch.empty_like(up)
-    n_rows = grad_output.shape[0]
+    total = grad_output.numel()
 
-    TILE_SIZE = next_power_of_2(n_cols)
-    grid = (n_rows,)
+    TILE_SIZE = _FLAT_TILE
+    grid = ((total + TILE_SIZE - 1) // TILE_SIZE,)
 
     ct.launch(
         torch.cuda.current_stream(),
