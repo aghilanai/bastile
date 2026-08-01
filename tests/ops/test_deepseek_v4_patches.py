@@ -139,6 +139,9 @@ def test_patched_matches_unpatched():
     expected = {
         "rms_norm_deepseek_v4",
         "swiglu_deepseek_v4",
+        "hyper_connection_deepseek_v4",
+        "hyper_head_deepseek_v4",
+        "hc_residual_combine_deepseek_v4",
         "fused_linear_cross_entropy_deepseek_v4",
     }
     missing = expected - set(applied)
@@ -151,6 +154,12 @@ def test_patched_matches_unpatched():
         mlp_cls = type(model.model.layers[0].mlp.shared_experts).__name__
         assert mlp_cls == "CuTileClampedSwiGLUMLP", f"shared-expert MLP not patched: {mlp_cls}"
         assert model.model.layers[0].mlp.shared_experts.limit == config.swiglu_limit
+        layer_cls = type(model.model.layers[0]).__name__
+        assert layer_cls == "CuTileDeepseekV4DecoderLayer", f"decoder layer not patched: {layer_cls}"
+        hc_cls = type(model.model.layers[0].attn_hc).__name__
+        assert hc_cls == "CuTileDeepseekV4HyperConnection", f"hyper-connection not patched: {hc_cls}"
+        head_cls = type(model.model.hc_head).__name__
+        assert head_cls == "CuTileDeepseekV4HyperHead", f"hyper head not patched: {head_cls}"
 
         loss_patched, grads_patched, _ = _fwd_bwd(model, input_ids, labels)
         del model
@@ -167,6 +176,9 @@ def test_patched_matches_unpatched():
 
     assert m.DeepseekV4RMSNorm.__name__ == "DeepseekV4RMSNorm", "RMSNorm class not restored"
     assert m.DeepseekV4MLP.__name__ == "DeepseekV4MLP", "MLP class not restored"
+    assert m.DeepseekV4HyperConnection.__name__ == "DeepseekV4HyperConnection", "HyperConnection class not restored"
+    assert m.DeepseekV4HyperHead.__name__ == "DeepseekV4HyperHead", "HyperHead class not restored"
+    assert m.DeepseekV4DecoderLayer.__name__ == "DeepseekV4DecoderLayer", "DecoderLayer class not restored"
     assert "core" not in m.DeepseekV4ForCausalLM.forward.__module__, "LCE forward not restored"
 
     # ... and a fresh model must reproduce the unpatched run bit-exactly.

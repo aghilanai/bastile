@@ -289,10 +289,49 @@ def _ensure_deepseek_v4_patches_registered() -> None:
             models=["deepseek_v4"],
         )
 
-    # Fused mHC hyper-connection patches (ops/hyper_connection.py) are staged
-    # but NOT registered yet: the final kernel revision fails to compile at
-    # small geometries (TileCompilerExecutionError, e.g. hc_mult=2 D=256).
-    # Re-enable once the compile issue is fixed and the smoke test is green.
+    # Fused mHC hyper-connection patches (ops/hyper_connection.py): a mix +
+    # collapse CuTile kernel pair per HC site (flat-H*D RMSNorm folded into
+    # the mix dots + sigmoid/softmax/Sinkhorn in registers, then the
+    # pre-weighted collapse), the HyperHead collapse, and the decoder layer's
+    # residual combine.
+    if registry.get("hyper_connection_deepseek_v4") is None:
+        try:
+            from .ops.hyper_connection import get_deepseek_v4_patch_classes
+
+            hc_cls, hc_head_cls, hc_layer_cls = get_deepseek_v4_patch_classes()
+        except ImportError:
+            logger.debug("transformers deepseek_v4 unavailable; skipping mHC hyper-connection patches")
+        else:
+            register_patch(
+                name="hyper_connection_deepseek_v4",
+                description="Fused CuTile mHC hyper-connection for DeepseekV4 (flat RMSNorm + mix dots + Sinkhorn + collapse)",
+                target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+                target_attr="DeepseekV4HyperConnection",
+                replacement=hc_cls,
+                has_backward=True,
+                priority=10,
+                models=["deepseek_v4"],
+            )
+            register_patch(
+                name="hyper_head_deepseek_v4",
+                description="Fused CuTile HyperHead final stream collapse for DeepseekV4",
+                target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+                target_attr="DeepseekV4HyperHead",
+                replacement=hc_head_cls,
+                has_backward=True,
+                priority=10,
+                models=["deepseek_v4"],
+            )
+            register_patch(
+                name="hc_residual_combine_deepseek_v4",
+                description="Fused CuTile mHC residual combine in the DeepseekV4 decoder layer (post*sub + comb^T @ streams in one pass)",
+                target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+                target_attr="DeepseekV4DecoderLayer",
+                replacement=hc_layer_cls,
+                has_backward=True,
+                priority=10,
+                models=["deepseek_v4"],
+            )
 
     # RoPE deliberately NOT patched for deepseek_v4. V4's apply_rotary_pos_emb
     # is a single-tensor partial rotary: it rotates only the trailing

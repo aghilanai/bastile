@@ -68,6 +68,7 @@ import cuda.tile as ct
 import torch
 from torch import Tensor
 
+from .moe.routing import build_routing
 from .utils import next_power_of_2
 
 ConstInt = ct.Constant[int]
@@ -123,10 +124,16 @@ def _csa_fwd(
 
         s = ct.mma(qt, ct.transpose(k), ct.zeros((H, BLOCK_W), dtype=ct.float32))
         s = ct.mul(s, log2e_scale)
-        s = ct.where(ct.broadcast_to(ct.reshape(valid, (1, BLOCK_W)), (H, BLOCK_W)), s, ct.full((H, BLOCK_W), _NEG_INF, dtype=ct.float32))
+        s = ct.where(
+            ct.broadcast_to(ct.reshape(valid, (1, BLOCK_W)), (H, BLOCK_W)),
+            s,
+            ct.full((H, BLOCK_W), _NEG_INF, dtype=ct.float32),
+        )
 
         m_new = ct.maximum(m_i, ct.max(s, axis=1))
-        m_safe = ct.where(ct.equal(m_new, ct.full((H,), _NEG_INF, dtype=ct.float32)), ct.zeros((H,), dtype=ct.float32), m_new)
+        m_safe = ct.where(
+            ct.equal(m_new, ct.full((H,), _NEG_INF, dtype=ct.float32)), ct.zeros((H,), dtype=ct.float32), m_new
+        )
         alpha = ct.exp2(ct.sub(m_i, m_safe), flush_to_zero=True)
         p = ct.exp2(ct.sub(s, ct.reshape(m_safe, (H, 1))), flush_to_zero=True)
         l_i = ct.add(ct.mul(l_i, alpha), ct.sum(p, axis=1))
@@ -146,15 +153,23 @@ def _csa_fwd(
     for g in range(nblocks):
         rows = ct.reshape(ct.load(topk_idx, index=(b, t, g), shape=(1, 1, BLOCK_G), padding_mode=PAD_ZERO), (BLOCK_G,))
         valid = ct.greater_equal(rows, ct.zeros((BLOCK_G,), dtype=ct.int32))
-        safe = ct.where(valid, ct.add(rows, ct.full((BLOCK_G,), b * T_C, dtype=ct.int32)), ct.zeros((BLOCK_G,), dtype=ct.int32))
+        safe = ct.where(
+            valid, ct.add(rows, ct.full((BLOCK_G,), b * T_C, dtype=ct.int32)), ct.zeros((BLOCK_G,), dtype=ct.int32)
+        )
         k = ct.gather(comp, (ct.reshape(safe, (BLOCK_G, 1)), col), check_bounds=True, padding_value=0.0)
 
         s = ct.mma(qt, ct.transpose(k), ct.zeros((H, BLOCK_G), dtype=ct.float32))
         s = ct.mul(s, log2e_scale)
-        s = ct.where(ct.broadcast_to(ct.reshape(valid, (1, BLOCK_G)), (H, BLOCK_G)), s, ct.full((H, BLOCK_G), _NEG_INF, dtype=ct.float32))
+        s = ct.where(
+            ct.broadcast_to(ct.reshape(valid, (1, BLOCK_G)), (H, BLOCK_G)),
+            s,
+            ct.full((H, BLOCK_G), _NEG_INF, dtype=ct.float32),
+        )
 
         m_new = ct.maximum(m_i, ct.max(s, axis=1))
-        m_safe = ct.where(ct.equal(m_new, ct.full((H,), _NEG_INF, dtype=ct.float32)), ct.zeros((H,), dtype=ct.float32), m_new)
+        m_safe = ct.where(
+            ct.equal(m_new, ct.full((H,), _NEG_INF, dtype=ct.float32)), ct.zeros((H,), dtype=ct.float32), m_new
+        )
         alpha = ct.exp2(ct.sub(m_i, m_safe), flush_to_zero=True)
         p = ct.exp2(ct.sub(s, ct.reshape(m_safe, (H, 1))), flush_to_zero=True)
         l_i = ct.add(ct.mul(l_i, alpha), ct.sum(p, axis=1))
@@ -169,7 +184,15 @@ def _csa_fwd(
     sink = ct.astype(ct.load(sinks, index=(0,), shape=(H,), padding_mode=PAD_ZERO), ct.float32)
     l_i = ct.add(l_i, ct.exp2(ct.sub(ct.mul(sink, ct.full((H,), _LOG2E, dtype=ct.float32)), m_i), flush_to_zero=True))
 
-    out = ct.mul(acc, ct.truediv(ct.full((H, 1), 1.0, dtype=ct.float32), ct.reshape(l_i, (H, 1)), rounding_mode=ct.RoundingMode.APPROX, flush_to_zero=True))
+    out = ct.mul(
+        acc,
+        ct.truediv(
+            ct.full((H, 1), 1.0, dtype=ct.float32),
+            ct.reshape(l_i, (H, 1)),
+            rounding_mode=ct.RoundingMode.APPROX,
+            flush_to_zero=True,
+        ),
+    )
     ct.store(o, index=(b, t, 0, 0), tile=ct.reshape(ct.astype(out, o.dtype), (1, 1, H, D)), allow_tma=False)
     ct.store(lse, index=(b, t, 0), tile=ct.reshape(ct.add(m_i, ct.log2(l_i)), (1, 1, H)), allow_tma=False)
 
@@ -241,9 +264,22 @@ def csa_attention_forward(
         (S, B),
         _csa_fwd,
         (
-            q, kv, comp2d, idx, sinks_f32, o, lse,
-            float(scaling * _LOG2E), T_c, window, topk, H, D,
-            block_w, block_g, num_w_tiles,
+            q,
+            kv,
+            comp2d,
+            idx,
+            sinks_f32,
+            o,
+            lse,
+            float(scaling * _LOG2E),
+            T_c,
+            window,
+            topk,
+            H,
+            D,
+            block_w,
+            block_g,
+            num_w_tiles,
         ),
     )
     return o, lse
@@ -302,3 +338,533 @@ def eager_csa_reference(
     probs = torch.softmax(combined, dim=-1, dtype=combined.dtype)[..., :-1]
     out = torch.matmul(probs.to(kf.dtype), kf)
     return out.transpose(1, 2).contiguous().to(q.dtype)
+
+
+# =============================================================================
+# Stage 2: CSA backward (Kernel C of the design doc)
+# =============================================================================
+#
+# Math (natural-log units; the kernels run it in base 2 against the saved
+# base-2 ``lse``, sink included): with z_i = scaling * (q . k_i) over the
+# window + gathered keys and z_sink = sink_h, p_i = exp(z_i) / Z where
+# Z includes the sink, and o = sum_i p_i v_i (v == k, sink has no value):
+#
+#   Delta_th = rowsum(dO_th * O_th) = sum_i p_i (dO . v_i)
+#   dq_th    = scaling * sum_i p_i (dO . v_i - Delta) k_i          (no sink term)
+#   dkv_i    = dV_i + dK_i  (K == V, MQA: summed over all queries/heads hitting i)
+#            = sum_{t,h} p_i dO_th  +  scaling * sum_{t,h} p_i (dO_th . v_i - Delta_th) q_th
+#   dsink_h  = sum_{b,t} p_sink (0 - Delta_th),  p_sink = exp2(sink_h*log2(e) - lse)
+#
+# The raw-kv window segment is dense/banded (key s is seen exactly by queries
+# t in [s, s + window)), so its dkv is a banded kernel over (key tile x query
+# tile x head) with a single fp32 accumulator per key tile — one writer,
+# deterministic. The gathered segment's dkv is irregular, so the (query,
+# picked-entry) pairs are counting-sorted entry-major with
+# ``moe.routing.build_routing`` (num_experts = B * T_c bins; the forward's -1
+# pick sentinels are remapped to B * T_c, routing's own >= num_experts EP
+# sentinel) at ``tile_m = 64`` so every 64-pair m-tile lies inside one entry
+# group; a gather-prologue pass (the ``experts.py`` F1/B0 pattern) turns each
+# m-tile into one fp32 partial [D], and a per-entry pass reduces the group's
+# partials in fixed ascending tile order. No float atomics anywhere; every
+# reduction has a fixed order, so all grads are bit-deterministic run to run.
+#
+# Tile-shape note: the dq kernel re-runs the forward's gathered-tile softmax
+# recompute chain, so its gather tiles MUST stay at 64 rows (the (128, 512)
+# tileiras blowup documented in the forward header applies here too).
+
+
+@ct.kernel
+def _csa_bwd_delta(
+    o,  # (B, S, H, D) bf16
+    do,  # (B, S, H, D) bf16
+    delta,  # (B, S, H) fp32 out: rowsum(dO * O)
+    H: ConstInt,
+    D: ConstInt,
+):
+    t = ct.bid(0)
+    b = ct.bid(1)
+    ot = ct.astype(
+        ct.reshape(ct.load(o, index=(b, t, 0, 0), shape=(1, 1, H, D), padding_mode=PAD_ZERO), (H, D)), ct.float32
+    )
+    dot = ct.astype(
+        ct.reshape(ct.load(do, index=(b, t, 0, 0), shape=(1, 1, H, D), padding_mode=PAD_ZERO), (H, D)), ct.float32
+    )
+    d = ct.sum(ct.mul(ot, dot), axis=1)
+    ct.store(delta, index=(b, t, 0), tile=ct.reshape(d, (1, 1, H)), allow_tma=False)
+
+
+@ct.kernel
+def _csa_bwd_dq(
+    q,  # (B, H, S, D) bf16
+    kv,  # (B, S, D) bf16
+    comp,  # (B * T_c, D) bf16
+    topk_idx,  # (B, S, K) int32 padded pick lists (-1 sentinel suffix)
+    do,  # (B, S, H, D) bf16
+    lse,  # (B, S, H) fp32 base-2, sink included
+    delta,  # (B, S, H) fp32
+    dq,  # (B, H, S, D) bf16 out
+    SCALE_LOG2E: ConstFloat,
+    SCALE: ConstFloat,
+    T_C: ConstInt,
+    WINDOW: ConstInt,
+    TOPK: ConstInt,
+    H: ConstInt,
+    D: ConstInt,
+    BLOCK_W: ConstInt,
+    BLOCK_G: ConstInt,
+    NUM_W_TILES: ConstInt,
+):
+    """dq[t] = scaling * sum_keys p * (dO.k - Delta) * k — forward's exact loop
+    structure with p recomputed from the saved LSE instead of online (m, l)."""
+    t = ct.bid(0)
+    b = ct.bid(1)
+
+    qt = ct.reshape(ct.load(q, index=(b, 0, t, 0), shape=(1, H, 1, D), padding_mode=PAD_ZERO), (H, D))
+    dot = ct.reshape(ct.load(do, index=(b, t, 0, 0), shape=(1, 1, H, D), padding_mode=PAD_ZERO), (H, D))
+    lse_t = ct.reshape(ct.load(lse, index=(b, t, 0), shape=(1, 1, H), padding_mode=PAD_ZERO), (H, 1))
+    dl_t = ct.reshape(ct.load(delta, index=(b, t, 0), shape=(1, 1, H), padding_mode=PAD_ZERO), (H, 1))
+
+    acc = ct.zeros((H, D), dtype=ct.float32)
+    log2e_scale = ct.full((H, 1), SCALE_LOG2E, dtype=ct.float32)
+    scale_t = ct.full((H, 1), SCALE, dtype=ct.float32)
+
+    # ---- segment 1: sliding raw window (same tiling as the forward) ---------
+    last_blk = t // BLOCK_W
+    w_pos_base = ct.arange(BLOCK_W, dtype=ct.int32)
+    for i in range(NUM_W_TILES):
+        blk = last_blk - (NUM_W_TILES - 1) + i
+        blk_c = max(blk, 0)
+        k = ct.reshape(ct.load(kv, index=(b, blk_c, 0), shape=(1, BLOCK_W, D), padding_mode=PAD_ZERO), (BLOCK_W, D))
+        pos = ct.add(w_pos_base, ct.full((BLOCK_W,), blk_c * BLOCK_W, dtype=ct.int32))
+        lo = ct.full((BLOCK_W,), t - WINDOW, dtype=ct.int32)
+        hi = ct.full((BLOCK_W,), t if blk >= 0 else -1, dtype=ct.int32)
+        valid = ct.where(ct.greater(pos, lo), ct.less_equal(pos, hi), ct.zeros((BLOCK_W,), dtype=ct.bool_))
+        valid_b = ct.broadcast_to(ct.reshape(valid, (1, BLOCK_W)), (H, BLOCK_W))
+
+        kt = ct.transpose(k)
+        s = ct.mma(qt, kt, ct.zeros((H, BLOCK_W), dtype=ct.float32))
+        s = ct.mul(s, log2e_scale)
+        s = ct.where(valid_b, s, ct.full((H, BLOCK_W), _NEG_INF, dtype=ct.float32))
+        p = ct.exp2(ct.sub(s, lse_t), flush_to_zero=True)
+        g = ct.mma(dot, kt, ct.zeros((H, BLOCK_W), dtype=ct.float32))
+        ds = ct.mul(ct.mul(p, ct.sub(g, dl_t)), scale_t)
+        acc = ct.mma(ct.astype(ds, ct.bfloat16), k, acc)
+
+    # ---- segment 2: gathered top-k entries (64-row tiles — see header) ------
+    all_idx = ct.reshape(ct.load(topk_idx, index=(b, t, 0), shape=(1, 1, TOPK), padding_mode=PAD_ZERO), (TOPK,))
+    nvalid = ct.sum(ct.where(ct.greater_equal(all_idx, ct.zeros((TOPK,), dtype=ct.int32)), 1, 0), axis=0)
+    nblocks = (nvalid.item() + BLOCK_G - 1) // BLOCK_G
+
+    col = ct.reshape(ct.arange(D, dtype=ct.int32), (1, D))
+    for gi in range(nblocks):
+        rows = ct.reshape(ct.load(topk_idx, index=(b, t, gi), shape=(1, 1, BLOCK_G), padding_mode=PAD_ZERO), (BLOCK_G,))
+        valid = ct.greater_equal(rows, ct.zeros((BLOCK_G,), dtype=ct.int32))
+        safe = ct.where(
+            valid, ct.add(rows, ct.full((BLOCK_G,), b * T_C, dtype=ct.int32)), ct.zeros((BLOCK_G,), dtype=ct.int32)
+        )
+        k = ct.gather(comp, (ct.reshape(safe, (BLOCK_G, 1)), col), check_bounds=True, padding_value=0.0)
+        valid_b = ct.broadcast_to(ct.reshape(valid, (1, BLOCK_G)), (H, BLOCK_G))
+
+        kt = ct.transpose(k)
+        s = ct.mma(qt, kt, ct.zeros((H, BLOCK_G), dtype=ct.float32))
+        s = ct.mul(s, log2e_scale)
+        s = ct.where(valid_b, s, ct.full((H, BLOCK_G), _NEG_INF, dtype=ct.float32))
+        p = ct.exp2(ct.sub(s, lse_t), flush_to_zero=True)
+        g = ct.mma(dot, kt, ct.zeros((H, BLOCK_G), dtype=ct.float32))
+        ds = ct.mul(ct.mul(p, ct.sub(g, dl_t)), scale_t)
+        acc = ct.mma(ct.astype(ds, ct.bfloat16), k, acc)
+
+    # The sink contributes to the denominator only (already inside lse) and
+    # carries no key/value, so it adds nothing to dq.
+    ct.store(dq, index=(b, 0, t, 0), tile=ct.reshape(ct.astype(acc, dq.dtype), (1, H, 1, D)), allow_tma=False)
+
+
+@ct.kernel
+def _csa_bwd_dkv_win(
+    q,  # (B, H, S, D) bf16
+    kv,  # (B, S_pad_bk rows valid to S, D) bf16
+    do,  # (B, S, H, D) bf16
+    lse,  # (B, S, H) fp32
+    delta,  # (B, S, H) fp32
+    d_kv,  # (B, S_bk_pad, D) bf16 out (rows >= S are exact zeros)
+    SCALE_LOG2E: ConstFloat,
+    SCALE: ConstFloat,
+    S: ConstInt,
+    WINDOW: ConstInt,
+    H: ConstInt,
+    D: ConstInt,
+    BK: ConstInt,  # key tile rows (== query tile rows)
+    NQT: ConstInt,  # cdiv(BK + WINDOW - 1, BK): query tiles a key tile can see
+):
+    """Banded window dkv: key s receives from queries t in [s, s + window).
+
+    One program owns a BK-key tile and walks its (query tile x head) band in a
+    fixed order, accumulating dV + dK into a single fp32 accumulator (K == V),
+    so each output row has exactly one writer — deterministic, no atomics.
+    """
+    sblk = ct.bid(0)
+    b = ct.bid(1)
+
+    k = ct.reshape(ct.load(kv, index=(b, sblk, 0), shape=(1, BK, D), padding_mode=PAD_ZERO), (BK, D))
+    kt = ct.transpose(k)
+    pos_s = ct.reshape(ct.add(ct.arange(BK, dtype=ct.int32), ct.full((BK,), sblk * BK, dtype=ct.int32)), (1, BK))
+
+    acc = ct.zeros((BK, D), dtype=ct.float32)
+    for j in range(NQT):
+        tq = sblk + j
+        pos_t = ct.reshape(ct.add(ct.arange(BK, dtype=ct.int32), ct.full((BK,), tq * BK, dtype=ct.int32)), (BK, 1))
+        pos_s_b = ct.broadcast_to(pos_s, (BK, BK))
+        pos_t_b = ct.broadcast_to(pos_t, (BK, BK))
+        valid = ct.less_equal(pos_s_b, pos_t_b)
+        valid = ct.where(
+            ct.greater(pos_s_b, ct.sub(pos_t_b, ct.full((BK, BK), WINDOW, dtype=ct.int32))),
+            valid,
+            ct.zeros((BK, BK), dtype=ct.bool_),
+        )
+        valid = ct.where(
+            ct.less(pos_t_b, ct.full((BK, BK), S, dtype=ct.int32)), valid, ct.zeros((BK, BK), dtype=ct.bool_)
+        )
+        neg = ct.full((BK, BK), _NEG_INF, dtype=ct.float32)
+
+        for h in range(H):
+            qh = ct.reshape(ct.load(q, index=(b, h, tq, 0), shape=(1, 1, BK, D), padding_mode=PAD_ZERO), (BK, D))
+            doh = ct.reshape(ct.load(do, index=(b, tq, h, 0), shape=(1, BK, 1, D), padding_mode=PAD_ZERO), (BK, D))
+            lse_h = ct.reshape(ct.load(lse, index=(b, tq, h), shape=(1, BK, 1), padding_mode=PAD_ZERO), (BK, 1))
+            dl_h = ct.reshape(ct.load(delta, index=(b, tq, h), shape=(1, BK, 1), padding_mode=PAD_ZERO), (BK, 1))
+
+            s = ct.mma(qh, kt, ct.zeros((BK, BK), dtype=ct.float32))
+            s = ct.mul(s, ct.full((BK, BK), SCALE_LOG2E, dtype=ct.float32))
+            s = ct.where(valid, s, neg)
+            p = ct.exp2(ct.sub(s, lse_h), flush_to_zero=True)
+            g = ct.mma(doh, kt, ct.zeros((BK, BK), dtype=ct.float32))
+            ds = ct.mul(ct.mul(p, ct.sub(g, dl_h)), ct.full((BK, BK), SCALE, dtype=ct.float32))
+            # dV and dK share one accumulator: d(kv) = dV + dK falls out of K == V.
+            acc = ct.mma(ct.transpose(ct.astype(p, ct.bfloat16)), doh, acc)
+            acc = ct.mma(ct.transpose(ct.astype(ds, ct.bfloat16)), qh, acc)
+
+    ct.store(d_kv, index=(b, sblk, 0), tile=ct.reshape(ct.astype(acc, d_kv.dtype), (1, BK, D)), allow_tma=False)
+
+
+@ct.function
+def _entry_of_tile(offsets_padded, tile_base: int, TILE_E: ConstInt, NUM_ENTRIES: ConstInt) -> int:
+    """Entry owning the m-tile at ``tile_base`` (experts.py's group lookup)."""
+    offs = ct.load(offsets_padded, index=(0,), shape=(TILE_E,), padding_mode=PAD_ZERO)
+    behind = ct.where(ct.less_equal(offs, ct.full((TILE_E,), tile_base, dtype=ct.int32)), 1, 0)
+    e = ct.sum(behind, axis=0)
+    return min(e.item(), NUM_ENTRIES - 1)
+
+
+@ct.kernel
+def _csa_bwd_dkv_gather_partial(
+    q2d,  # (B * H * S, D) bf16 view of q
+    do2d,  # (B * S * H, D) bf16 view of grad_o
+    comp,  # (B * T_c, D) bf16
+    lse2d,  # (B * S, H) fp32
+    delta2d,  # (B * S, H) fp32
+    row_src,  # (s_pad,) int32: sorted pair -> flat token b * S + t (-1 holes)
+    offsets_padded,  # (TILE_E,) int32 padded inclusive group ends
+    partials,  # (s_pad / TILE_P, D) fp32 out: per-m-tile partial dkv
+    SCALE_LOG2E: ConstFloat,
+    SCALE: ConstFloat,
+    T_C: ConstInt,
+    S: ConstInt,
+    H: ConstInt,
+    D: ConstInt,
+    TILE_P: ConstInt,  # pairs per m-tile == routing tile_m
+    TILE_E: ConstInt,
+    NUM_ENTRIES: ConstInt,  # B * T_c
+):
+    """Per-m-tile partial dkv of one compressed entry (gather-prologue pass).
+
+    The padded routing layout guarantees the whole tile belongs to one entry,
+    so the program resolves its entry once, re-gathers the 64 pair rows' q/dO
+    per head, recomputes p from the saved LSE, and folds everything into a
+    single [1, D] fp32 partial via fixed-shape mmas — deterministic.
+    """
+    m = ct.bid(0)
+    rows_flat = ct.astype(ct.load(row_src, index=(m,), shape=(TILE_P,), padding_mode=PAD_ZERO), ct.int32)
+    ghost = ct.max(rows_flat, axis=0)
+    if ghost.item() < 0:
+        # Pure padding tile (holes / ghost tail): contributes exact zeros.
+        ct.store(partials, index=(m, 0), tile=ct.zeros((1, D), dtype=ct.float32), allow_tma=False)
+        return
+
+    e = _entry_of_tile(offsets_padded, m * TILE_P, TILE_E, NUM_ENTRIES)
+    bb = e // T_C
+    kf = ct.load(comp, index=(e, 0), shape=(1, D), padding_mode=PAD_ZERO)  # (1, D) bf16
+    kcol = ct.transpose(kf)  # (D, 1)
+
+    rows = ct.reshape(rows_flat, (TILE_P, 1))
+    valid = ct.greater_equal(rows, ct.zeros((TILE_P, 1), dtype=ct.int32))
+    neg = ct.full((TILE_P, 1), -1, dtype=ct.int32)
+    t_rows = ct.sub(rows, ct.full((TILE_P, 1), bb * S, dtype=ct.int32))
+    col_d = ct.reshape(ct.arange(D, dtype=ct.int32), (1, D))
+    zero_p = ct.zeros((TILE_P, 1), dtype=ct.float32)
+
+    acc = ct.zeros((1, D), dtype=ct.float32)
+    for h in range(H):
+        # Hole rows must stay at -1 so the gathers pad exact zeros.
+        qrow = ct.where(valid, ct.add(t_rows, ct.full((TILE_P, 1), (bb * H + h) * S, dtype=ct.int32)), neg)
+        dorow = ct.where(
+            valid,
+            ct.add(ct.mul(rows, ct.full((TILE_P, 1), H, dtype=ct.int32)), ct.full((TILE_P, 1), h, dtype=ct.int32)),
+            neg,
+        )
+        qh = ct.gather(q2d, (qrow, col_d), check_bounds=True, padding_value=0.0)  # (TILE_P, D) bf16
+        doh = ct.gather(do2d, (dorow, col_d), check_bounds=True, padding_value=0.0)
+        hcol = ct.full((TILE_P, 1), h, dtype=ct.int32)
+        lse_h = ct.gather(lse2d, (rows, hcol), check_bounds=True, padding_value=0.0)
+        dl_h = ct.gather(delta2d, (rows, hcol), check_bounds=True, padding_value=0.0)
+
+        qk = ct.mma(qh, kcol, ct.zeros((TILE_P, 1), dtype=ct.float32))
+        p = ct.exp2(ct.sub(ct.mul(qk, ct.full((TILE_P, 1), SCALE_LOG2E, dtype=ct.float32)), lse_h), flush_to_zero=True)
+        p = ct.where(valid, p, zero_p)
+        g = ct.mma(doh, kcol, ct.zeros((TILE_P, 1), dtype=ct.float32))
+        coef = ct.mul(ct.mul(p, ct.sub(g, dl_h)), ct.full((TILE_P, 1), SCALE, dtype=ct.float32))
+
+        acc = ct.mma(ct.transpose(ct.astype(p, ct.bfloat16)), doh, acc)
+        acc = ct.mma(ct.transpose(ct.astype(coef, ct.bfloat16)), qh, acc)
+
+    ct.store(partials, index=(m, 0), tile=acc, allow_tma=False)
+
+
+@ct.kernel
+def _csa_bwd_dkv_reduce(
+    partials,  # (s_pad / TILE_P, D) fp32
+    offsets,  # (NUM_ENTRIES,) int32 real inclusive group ends
+    offsets_padded,  # (NUM_ENTRIES,) int32 padded inclusive group ends
+    d_comp,  # (NUM_ENTRIES, D) bf16 out
+    TILE_P: ConstInt,
+    D: ConstInt,
+):
+    """Fixed-order reduction of one entry's m-tile partials (single writer).
+
+    Only ceil(count / TILE_P) tiles from the entry's padded base hold real
+    pairs (the rest of the padded group is holes that produced zero partials),
+    so the loop is bounded by the real count. Entries picked by no query get
+    an exactly-zero gradient.
+    """
+    e = ct.bid(0)
+    end = ct.sum(ct.load(offsets, index=(e,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
+    if e == 0:
+        cnt = end
+        pbase = 0
+    else:
+        prev = ct.sum(ct.load(offsets, index=(e - 1,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
+        pbase = ct.sum(ct.load(offsets_padded, index=(e - 1,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
+        cnt = end - prev
+
+    t0 = pbase // TILE_P
+    ntiles = (cnt + TILE_P - 1) // TILE_P
+    acc = ct.zeros((1, D), dtype=ct.float32)
+    for i in range(ntiles):
+        acc = ct.add(acc, ct.load(partials, index=(t0 + i, 0), shape=(1, D), padding_mode=PAD_ZERO))
+    ct.store(d_comp, index=(e, 0), tile=ct.astype(acc, d_comp.dtype), allow_tma=False)
+
+
+def _csa_backward(
+    grad_o: Tensor,
+    q: Tensor,
+    kv3: Tensor,
+    comp3: Tensor,
+    idx: Tensor,
+    sinks: Tensor,
+    o: Tensor,
+    lse: Tensor,
+    *,
+    scaling: float,
+    window: int,
+    block_w: int,
+    block_g: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Launch the full CSA backward. Returns (dq, d_kv3, d_comp3, d_sinks_f32).
+
+    ``idx`` must be the SAME power-of-2-padded int32 pick list the forward
+    kernel consumed (extra -1 sentinels are a suffix, so remapping -1 to the
+    routing sentinel keeps pair counts exact).
+    """
+    B, H, S, D = q.shape
+    T_c = comp3.shape[1]
+    topk = idx.shape[-1]
+    device = q.device
+    scale_log2e = float(scaling * _LOG2E)
+
+    grad_o = grad_o.contiguous()
+    comp2d = comp3.reshape(B * T_c, D)
+    stream = torch.cuda.current_stream()
+
+    # Delta pre-pass: rowsum(dO * O) on the forward's [B, S, H, D] layout.
+    delta = torch.empty(B, S, H, device=device, dtype=torch.float32)
+    ct.launch(stream, (S, B), _csa_bwd_delta, (o, grad_o, delta, H, D))
+
+    # dQ: one program per (query, batch), forward's exact loop structure.
+    dq = torch.empty_like(q)
+    block_g = min(block_g, topk)
+    num_w_tiles = (window + block_w - 1) // block_w + 1
+    ct.launch(
+        stream,
+        (S, B),
+        _csa_bwd_dq,
+        (
+            q,
+            kv3,
+            comp2d,
+            idx,
+            grad_o,
+            lse,
+            delta,
+            dq,
+            scale_log2e,
+            float(scaling),
+            T_c,
+            window,
+            topk,
+            H,
+            D,
+            block_w,
+            block_g,
+            num_w_tiles,
+        ),
+    )
+
+    # Window dkv: banded, one key tile per program. The output buffer is
+    # allocated at a tile multiple so the one-shot stores never clip.
+    bk = block_w
+    nqt = (bk + window - 1 + bk - 1) // bk
+    s_bk = ((S + bk - 1) // bk) * bk
+    d_kv_buf = torch.empty(B, s_bk, D, device=device, dtype=kv3.dtype)
+    ct.launch(
+        stream,
+        (s_bk // bk, B),
+        _csa_bwd_dkv_win,
+        (q, kv3, grad_o, lse, delta, d_kv_buf, scale_log2e, float(scaling), S, window, H, D, bk, nqt),
+    )
+    d_kv3 = d_kv_buf[:, :S] if s_bk != S else d_kv_buf
+
+    # Gathered dkv: counting-sort the (query, picked-entry) pairs entry-major
+    # (deterministic), then partial-per-m-tile + fixed-order per-entry reduce.
+    num_entries = B * T_c
+    tile_p = 64
+    b_off = (torch.arange(B, device=device, dtype=torch.int32) * T_c).view(B, 1, 1)
+    ids = torch.where(idx < 0, torch.full_like(idx, num_entries), idx + b_off)
+    plan = build_routing(ids.reshape(B * S, topk), num_entries, tile_m=tile_p)
+
+    n_mtiles = plan.s_pad // tile_p
+    partials = torch.empty(n_mtiles, D, device=device, dtype=torch.float32)
+    tile_e = next_power_of_2(num_entries)
+    ct.launch(
+        stream,
+        (n_mtiles,),
+        _csa_bwd_dkv_gather_partial,
+        (
+            q.reshape(B * H * S, D),
+            grad_o.reshape(B * S * H, D),
+            comp2d,
+            lse.reshape(B * S, H),
+            delta.reshape(B * S, H),
+            plan.row_src,
+            plan.offsets_padded_full,
+            partials,
+            scale_log2e,
+            float(scaling),
+            T_c,
+            S,
+            H,
+            D,
+            tile_p,
+            tile_e,
+            num_entries,
+        ),
+    )
+    d_comp2d = torch.empty(num_entries, D, device=device, dtype=comp3.dtype)
+    ct.launch(
+        stream,
+        (num_entries,),
+        _csa_bwd_dkv_reduce,
+        (partials, plan.offsets, plan.offsets_padded, d_comp2d, tile_p, D),
+    )
+    d_comp3 = d_comp2d.view(B, T_c, D)
+
+    # Sink gradient: the sink sits in the denominator only, so
+    # dsink_h = -sum_{b,t} p_sink * Delta with p_sink = exp2(sink*log2e - lse).
+    # Plain torch reductions here are run-to-run deterministic.
+    p_sink = torch.exp2(sinks.float().mul(_LOG2E).view(1, 1, H) - lse)
+    d_sinks = -(p_sink * delta).sum(dim=(0, 1))
+
+    return dq, d_kv3, d_comp3, d_sinks
+
+
+class _CSAAttentionFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, kv, compressed_kv, topk_idx, sinks, scaling, window, block_w, block_g):
+        kv_dim = kv.dim()
+        comp_dim = compressed_kv.dim()
+        kv3 = (kv.squeeze(1) if kv_dim == 4 else kv).contiguous()
+        comp3 = (compressed_kv.squeeze(1) if comp_dim == 4 else compressed_kv).contiguous()
+        if scaling is None:
+            scaling = q.shape[-1] ** -0.5
+
+        # Pad the pick lists to a power of two HERE so forward and backward
+        # consume the identical padded list (padding is a suffix of extra -1
+        # sentinels; csa_attention_forward's own padding is then a no-op).
+        idx = topk_idx.to(torch.int32).contiguous()
+        topk_pad = next_power_of_2(max(idx.shape[-1], 1))
+        if topk_pad != idx.shape[-1]:
+            idx = torch.nn.functional.pad(idx, (0, topk_pad - idx.shape[-1]), value=-1)
+
+        qc = q.contiguous()
+        o, lse = csa_attention_forward(
+            qc, kv3, comp3, idx, sinks, scaling=scaling, window=window, block_w=block_w, block_g=block_g
+        )
+        ctx.save_for_backward(qc, kv3, comp3, idx, sinks, o, lse)
+        ctx.scaling = scaling
+        ctx.window = window
+        ctx.block_w = block_w
+        ctx.block_g = block_g
+        ctx.kv_dim = kv_dim
+        ctx.comp_dim = comp_dim
+        return o
+
+    @staticmethod
+    def backward(ctx, grad_o):
+        q, kv3, comp3, idx, sinks, o, lse = ctx.saved_tensors
+        dq, d_kv3, d_comp3, d_sinks = _csa_backward(
+            grad_o,
+            q,
+            kv3,
+            comp3,
+            idx,
+            sinks,
+            o,
+            lse,
+            scaling=ctx.scaling,
+            window=ctx.window,
+            block_w=ctx.block_w,
+            block_g=ctx.block_g,
+        )
+        d_kv = d_kv3.unsqueeze(1) if ctx.kv_dim == 4 else d_kv3
+        d_comp = d_comp3.unsqueeze(1) if ctx.comp_dim == 4 else d_comp3
+        return dq, d_kv, d_comp, None, d_sinks.to(sinks.dtype), None, None, None, None
+
+
+def csa_attention(
+    q: Tensor,
+    kv: Tensor,
+    compressed_kv: Tensor,
+    topk_idx: Tensor,
+    sinks: Tensor,
+    *,
+    scaling: float | None = None,
+    window: int = 128,
+    block_w: int = 64,
+    block_g: int = 64,
+) -> Tensor:
+    """Differentiable fused CSA attention (forward Kernel B + backward Kernel C).
+
+    Same contract as :func:`csa_attention_forward` (which this wraps), but
+    returns only ``o`` ``[B, S, H, D]`` and is a ``torch.autograd.Function``:
+    backward produces deterministic ``dq`` / ``d(kv)`` / ``d(compressed_kv)``
+    / ``d(sinks)`` (``topk_idx`` is integer — no gradient, matching the
+    model's structurally-detached indexer).
+    """
+    return _CSAAttentionFunction.apply(q, kv, compressed_kv, topk_idx, sinks, scaling, window, block_w, block_g)

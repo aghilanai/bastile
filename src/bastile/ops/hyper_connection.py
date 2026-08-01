@@ -18,20 +18,27 @@ into the next stream stack.
 
 This module fuses each site into a handful of persistent CuTile kernels:
 
-* ``_hc_fwd``: one launch per site. The flat-``H*D`` RMSNorm never
+* ``_hc_fwd``: the mix half of a site. The flat-``H*D`` RMSNorm never
   materializes the fp32 flat tensor: since
   ``mix = fn @ (flat * rstd) = rstd * (fn @ flat)`` and ``rstd`` is a
-  per-token scalar, pass A accumulates the fp32 sum-of-squares *and* the
-  ``(2+H)*H`` fp32 dot products in one sweep, then applies ``rstd`` to the
-  dots. Sigmoid, softmax and all Sinkhorn iterations then run entirely in
-  registers on ``[TILE_M, H, H]`` tiles, and pass B re-streams the input tile
-  to emit the pre-weighted collapse. Saves only the mix logits and ``rstd``.
-* ``_hc_bwd_token``: recomputes the sigmoid/softmax/Sinkhorn chain forward
-  from the saved logits (parking the tiny per-step ``H x H`` state in an
-  L2-resident scratch), reverse-modes through the Sinkhorn iterations, and
-  reduces the incoming collapse gradient against the streams for ``d_pre``.
-  Emits per-token linear-path coefficients plus per-CTA fp32 partials for
-  ``d_base`` / ``d_scale``.
+  per-token scalar, one sweep accumulates the fp32 sum-of-squares *and* the
+  ``(2+H)*H`` fp32 dot products, then applies ``rstd`` to the dots. Sigmoid,
+  softmax and all Sinkhorn iterations then run entirely in registers on
+  ``[TILE_M, H, H]`` tiles. Saves only the mix logits and ``rstd``.
+* ``_hc_collapse_fwd``: re-streams the input to emit the pre-weighted
+  collapse, recomputing ``pre`` from the saved logits. (This second sweep
+  lived inside ``_hc_fwd`` originally; splitting it out costs one extra
+  ~2 us launch per site and zero extra DRAM traffic — the fused kernel also
+  made two sweeps over X — and sidesteps a tileiras pathology, see below.)
+* ``_hc_bwd_sink`` / ``_hc_bwd_pre``: the token-parallel backward stage.
+  ``_hc_bwd_sink`` recomputes the sigmoid/softmax/Sinkhorn chain forward from
+  the saved logits (parking the tiny per-step ``H x H`` state in an
+  L2-resident scratch) and reverse-modes through the Sinkhorn iterations —
+  touching only a few hundred bytes per token. ``_hc_bwd_pre`` then reduces
+  the incoming collapse gradient against the streams for ``d_pre``. Together
+  they emit per-token linear-path coefficients plus per-CTA fp32 partials
+  for ``d_base`` / ``d_scale``. (Two kernels, not one: see the compile-time
+  strategy below.)
 * ``_hc_bwd_cols``: column-parallel pass producing ``d_streams`` and
   deterministic per-CTA fp32 partials for ``d_fn`` (fixed-order host reduce,
   no float atomics — same pattern as rms_norm.py's dw).
@@ -39,9 +46,35 @@ This module fuses each site into a handful of persistent CuTile kernels:
   combine ``post[k] * sub + sum_j comb[j, k] * stream[j]`` in one pass over
   ``[B, S, H, D]`` (upstream: broadcast mul + H x H matmul + add).
 
+Compile-time strategy (two independent tileiras pathologies to avoid):
+
+1. Chunk counts (``NCH``/``NCD``), the Sinkhorn iteration count and
+   ``1/(H*D)`` are **runtime** kernel arguments, not ``ct.Constant``s. An
+   earlier revision baked them in as constants, which fully unrolled the
+   chunk loops: tileiras was handed megabyte-scale straight-line bodies and
+   went pathological — 30-150 s per specialization at the geometries the
+   unit tests cover, and the ``HEAD=1, H=4`` variant (NMIXP=8 MMAs over 8
+   unrolled chunks) never terminated (killed after 10+ CPU-min; a killed /
+   OOM-killed tileiras surfaces as ``TileCompilerExecutionError: Return code
+   -9``). Runtime bounds also mean one compile per ``(H, TILE_K, HEAD,
+   SPLITX, dtype)`` covers every ``D`` and Sinkhorn count.
+2. The mix MMAs and the collapse sweep live in **separate kernels**. With
+   both in one kernel body, any specialization with ``NMIXP=32`` (H=4 mix:
+   rolled (16,256)x(256,32) MMA loop followed by a second rolled sweep over
+   X) compiles for 6+ minutes at -O3 (and no better at -O2); each half alone
+   compiles in ~1-3 s. Isolated in scratch probes: pass A alone 0.8 s, pass
+   A+B with NMIXP=8 3.2 s, pass A+B with NMIXP=32 pathological — the
+   combination, not either half, is the trigger.
+
 ``DeepseekV4HyperHead`` (final stream collapse before the shared norm) is the
-same computation with only the ``pre`` group and no Sinkhorn; the kernels
-take a ``HEAD`` compile-time flag that traces the post/comb work out.
+same computation with only the ``pre`` group and no Sinkhorn. It reuses the
+exact same kernel binaries as the full site: the head's ``(H, H*D)`` fn /
+``(H,)`` base / ``(1,)`` scale zero-pad up to the full ``(2+H)*H`` row layout
+inside the tile loads, the (garbage, cheap) post/comb outputs are discarded,
+and the backward feeds zero ``d_post`` / ``d_comb``, so every gradient that
+flows is exactly the pre-group one. Param grads are sliced back to the head's
+row count on the host. This costs negligible extra work at the single head
+site and halves the number of kernel specializations to JIT.
 
 Precision strategy: everything is fp32 like upstream (params are
 ``_keep_in_fp32_modules_strict``). The wide dot products use bf16 tensor-core
@@ -70,7 +103,7 @@ def _sigmoid(z):
 
 
 # ---------------------------------------------------------------------------
-# Kernel HC1 forward.
+# Kernel HC1 forward, stage 1 (mix): sum-of-squares + mix dots + Sinkhorn.
 #
 # Buffer layout (MIX / A / DBP, width NMIXP = next_pow2(max((2+H)*H, 8))):
 #   [pre 0:H | post H:2H | comb 2H:2H+H*H | zero-pad], matching fn's rows.
@@ -83,41 +116,34 @@ def _hc_fwd(
     SCALE,  # (3,) or (1,) for HEAD
     POST,  # (M, H) fp32 out
     COMB,  # (M, H*H) fp32 out
-    COL,  # (M, D) out, X dtype
     MIX,  # (M, NMIXP) fp32 saved mix logits
     RSTD,  # (M,) fp32 saved
+    NCH,  # runtime: H*D // TILE_K
+    ITERS,  # runtime: Sinkhorn iterations
+    INV_HD,  # runtime: 1.0 / (H*D)
     TILE_M: ConstInt,
     TILE_K: ConstInt,
     H: ConstInt,
-    D: ConstInt,
     NMIXP: ConstInt,
-    ITERS: ConstInt,
     RMS_EPS: ConstFloat,
     HC_EPS: ConstFloat,
-    HEAD: ConstInt,
     SPLITX: ConstInt,  # 1 when X is not bf16 and must be bf16-decomposed for the MMAs
 ):
     bid = ct.bid(0)
     nb = ct.num_blocks(0)
     M = X.shape[0]
     upper = (M + TILE_M - 1) // TILE_M
-    HD = H * D
-    NCH = HD // TILE_K
-    NCD = D // TILE_K
     HH = H * H
 
     bt = ct.astype(ct.load(BASE, index=(0,), shape=(NMIXP,), padding_mode=PAD_ZERO), ct.float32)
-    b_pre = ct.reshape(ct.extract(bt, (0,), (H,)), (1, H))
     st = ct.astype(ct.load(SCALE, index=(0,), shape=(4,), padding_mode=PAD_ZERO), ct.float32)
-    s0 = ct.reshape(ct.extract(st, (0,), (1,)), (1, 1))
-    if HEAD == 0:
-        b_post = ct.reshape(ct.extract(bt, (1,), (H,)), (1, H))
-        if H == 4:
-            b_comb = ct.reshape(ct.cat((ct.extract(bt, (1,), (8,)), ct.extract(bt, (2,), (8,))), axis=0), (1, H, H))
-        else:  # H == 2
-            b_comb = ct.reshape(ct.extract(bt, (1,), (4,)), (1, H, H))
-        s1 = ct.reshape(ct.extract(st, (1,), (1,)), (1, 1))
-        s2 = ct.reshape(ct.extract(st, (2,), (1,)), (1, 1, 1))
+    b_post = ct.reshape(ct.extract(bt, (1,), (H,)), (1, H))
+    if H == 4:
+        b_comb = ct.reshape(ct.cat((ct.extract(bt, (1,), (8,)), ct.extract(bt, (2,), (8,))), axis=0), (1, H, H))
+    else:  # H == 2
+        b_comb = ct.reshape(ct.extract(bt, (1,), (4,)), (1, H, H))
+    s1 = ct.reshape(ct.extract(st, (1,), (1,)), (1, 1))
+    s2 = ct.reshape(ct.extract(st, (2,), (1,)), (1, 1, 1))
 
     for i in range(bid, upper, nb):
         # Pass A: one sweep for the flat-H*D sum-of-squares AND the mix dots
@@ -160,38 +186,66 @@ def _hc_fwd(
                 part = ct.mma(xh, fl, part)
             acc = acc + part
 
-        r = ct.rsqrt(ssq * (1.0 / HD) + RMS_EPS)
+        r = ct.rsqrt(ssq * INV_HD + RMS_EPS)
         ct.store(RSTD, index=(i,), tile=ct.reshape(r, (TILE_M,)), allow_tma=False)
         accr = acc * r
         ct.store(MIX, index=(i, 0), tile=accr, allow_tma=False)
 
-        pre_w = ct.extract(accr, (0, 0), (TILE_M, H))
-        spre = _sigmoid(pre_w * s0 + b_pre)
-        pre = spre + HC_EPS
+        post_w = ct.extract(accr, (0, 1), (TILE_M, H))
+        if H == 4:
+            comb_w = ct.cat((ct.extract(accr, (0, 1), (TILE_M, 8)), ct.extract(accr, (0, 2), (TILE_M, 8))), axis=1)
+        else:  # H == 2
+            comb_w = ct.extract(accr, (0, 1), (TILE_M, 4))
 
-        if HEAD == 0:
-            post_w = ct.extract(accr, (0, 1), (TILE_M, H))
-            if H == 4:
-                comb_w = ct.cat((ct.extract(accr, (0, 1), (TILE_M, 8)), ct.extract(accr, (0, 2), (TILE_M, 8))), axis=1)
-            else:  # H == 2
-                comb_w = ct.extract(accr, (0, 1), (TILE_M, 4))
+        post = ct.mul(2.0, _sigmoid(post_w * s1 + b_post))
+        ct.store(POST, index=(i, 0), tile=post, allow_tma=False)
 
-            post = ct.mul(2.0, _sigmoid(post_w * s1 + b_post))
-            ct.store(POST, index=(i, 0), tile=post, allow_tma=False)
-
-            # Softmax + Sinkhorn, entirely in registers on (TILE_M, H, H).
-            logits = ct.reshape(comb_w, (TILE_M, H, H)) * s2 + b_comb
-            mx = ct.max(logits, axis=2, keepdims=True)
-            e = ct.exp(logits - mx)
-            sm = e / ct.sum(e, axis=2, keepdims=True)
-            comb = sm + HC_EPS
+        # Softmax + Sinkhorn, entirely in registers on (TILE_M, H, H).
+        logits = ct.reshape(comb_w, (TILE_M, H, H)) * s2 + b_comb
+        mx = ct.max(logits, axis=2, keepdims=True)
+        e = ct.exp(logits - mx)
+        sm = e / ct.sum(e, axis=2, keepdims=True)
+        comb = sm + HC_EPS
+        comb = comb / (ct.sum(comb, axis=1, keepdims=True) + HC_EPS)
+        for _it in range(ITERS - 1):
+            comb = comb / (ct.sum(comb, axis=2, keepdims=True) + HC_EPS)
             comb = comb / (ct.sum(comb, axis=1, keepdims=True) + HC_EPS)
-            for _it in range(ITERS - 1):
-                comb = comb / (ct.sum(comb, axis=2, keepdims=True) + HC_EPS)
-                comb = comb / (ct.sum(comb, axis=1, keepdims=True) + HC_EPS)
-            ct.store(COMB, index=(i, 0), tile=ct.reshape(comb, (TILE_M, HH)), allow_tma=False)
+        ct.store(COMB, index=(i, 0), tile=ct.reshape(comb, (TILE_M, HH)), allow_tma=False)
 
-        # Pass B: pre-weighted stream collapse.
+
+# ---------------------------------------------------------------------------
+# Kernel HC1 forward, stage 2 (collapse): pre-weighted stream collapse,
+# recomputing `pre` from the saved mix logits. Kept out of _hc_fwd on purpose
+# (see the module docstring's compile-time strategy note 2).
+# ---------------------------------------------------------------------------
+@ct.kernel(occupancy=1)
+def _hc_collapse_fwd(
+    X,  # (M, H*D) input streams
+    MIX,  # (M, NMIXP) fp32 saved mix logits (rstd already applied)
+    BASE,
+    SCALE,
+    COL,  # (M, D) out, X dtype
+    NCD,  # runtime: D // TILE_K
+    TILE_M: ConstInt,
+    TILE_K: ConstInt,
+    H: ConstInt,
+    NMIXP: ConstInt,
+    HC_EPS: ConstFloat,
+):
+    bid = ct.bid(0)
+    nb = ct.num_blocks(0)
+    M = X.shape[0]
+    upper = (M + TILE_M - 1) // TILE_M
+
+    bt = ct.astype(ct.load(BASE, index=(0,), shape=(NMIXP,), padding_mode=PAD_ZERO), ct.float32)
+    b_pre = ct.reshape(ct.extract(bt, (0,), (H,)), (1, H))
+    st = ct.astype(ct.load(SCALE, index=(0,), shape=(4,), padding_mode=PAD_ZERO), ct.float32)
+    s0 = ct.reshape(ct.extract(st, (0,), (1,)), (1, 1))
+
+    for i in range(bid, upper, nb):
+        mixt = ct.load(MIX, index=(i, 0), shape=(TILE_M, NMIXP), padding_mode=PAD_ZERO)
+        pre_w = ct.extract(mixt, (0, 0), (TILE_M, H))
+        pre = _sigmoid(pre_w * s0 + b_pre) + HC_EPS
         for kd in range(NCD):
             colacc = ct.zeros((TILE_M, TILE_K), dtype=ct.float32)
             for hh in range(H):
@@ -204,60 +258,229 @@ def _hc_fwd(
 
 
 # ---------------------------------------------------------------------------
-# Kernel HC1 backward, stage 1 (token-parallel).
+# Kernel HC1 backward, stage 1a (token-parallel, tiny bandwidth): the
+# post/comb sigmoid + Sinkhorn reverse pass. Never touches X or DCOL, so it
+# reads/writes only a few hundred bytes per token. Kept separate from the
+# X-streaming stage 1b for the same tileiras compile-pathology reason as the
+# forward split (module docstring, note 2) — each half compiles in ~1-3 s
+# where the fused version took 7+ s per specialization.
+#
+# Stores A rows [H:] (pre columns zeroed; stage 1b fills them), the raw
+# post+comb csum partial in MISC col 1, and the post/comb halves of the
+# per-CTA d_base / d_scale partials.
 # ---------------------------------------------------------------------------
 @ct.kernel(occupancy=1)
-def _hc_bwd_token(
-    X,  # (M, H*D)
+def _hc_bwd_sink(
     MIX,  # (M, NMIXP) saved
     RSTD,  # (M,) saved
     DPOST,  # (M, H) fp32 incoming grad
     DCOMB,  # (M, H*H) fp32 incoming grad
-    DCOL,  # (M, D) incoming grad
     BASE,
     SCALE,
-    A,  # (M, NMIXP) fp32 out: a_j = g_mix_j * rstd (fn-row order)
-    MISC,  # (M, 8) fp32 out: [c, _, _, _, pre_0..pre_{H-1}]
+    A,  # (M, NMIXP) fp32 out: a_j = g_mix_j * rstd (fn-row order; pre cols 0)
+    MISC,  # (M, 8) fp32 out: col 1 <- csum_postcomb (raw, no rstd)
     SKY,  # (M, (2*ITERS-1)*H*H) fp32 scratch: Sinkhorn step outputs
     SKT,  # (M, (2*ITERS-1)*H) fp32 scratch: Sinkhorn step divisors
-    DBP,  # (G, NMIXP) fp32 per-CTA d_base partials
-    DSP,  # (G, 4) fp32 per-CTA d_scale partials
+    DBP,  # (G, NMIXP) fp32 per-CTA d_base partials (pre cols 0)
+    DSP,  # (G, 4) fp32 per-CTA d_scale partials [0, ds1, ds2, 0]
+    ITERS,  # runtime: Sinkhorn iterations
+    TILE_M: ConstInt,
+    H: ConstInt,
+    NMIXP: ConstInt,
+    HC_EPS: ConstFloat,
+):
+    bid = ct.bid(0)
+    nb = ct.num_blocks(0)
+    M = MIX.shape[0]
+    upper = (M + TILE_M - 1) // TILE_M
+    HH = H * H
+
+    bt = ct.astype(ct.load(BASE, index=(0,), shape=(NMIXP,), padding_mode=PAD_ZERO), ct.float32)
+    st = ct.astype(ct.load(SCALE, index=(0,), shape=(4,), padding_mode=PAD_ZERO), ct.float32)
+    b_post = ct.reshape(ct.extract(bt, (1,), (H,)), (1, H))
+    if H == 4:
+        b_comb = ct.reshape(ct.cat((ct.extract(bt, (1,), (8,)), ct.extract(bt, (2,), (8,))), axis=0), (1, H, H))
+    else:  # H == 2
+        b_comb = ct.reshape(ct.extract(bt, (1,), (4,)), (1, H, H))
+    s1 = ct.reshape(ct.extract(st, (1,), (1,)), (1, 1))
+    s2 = ct.reshape(ct.extract(st, (2,), (1,)), (1, 1))
+
+    db_post = ct.zeros((1, H), dtype=ct.float32)
+    db_comb = ct.zeros((1, HH), dtype=ct.float32)
+    ds1 = ct.zeros((1, 1), dtype=ct.float32)
+    ds2 = ct.zeros((1, 1), dtype=ct.float32)
+
+    for i in range(bid, upper, nb):
+        r = ct.reshape(ct.load(RSTD, index=(i,), shape=(TILE_M,), padding_mode=PAD_ZERO), (TILE_M, 1))
+        mixt = ct.load(MIX, index=(i, 0), shape=(TILE_M, NMIXP), padding_mode=PAD_ZERO)
+
+        post_w = ct.extract(mixt, (0, 1), (TILE_M, H))
+        if H == 4:
+            comb_w = ct.cat((ct.extract(mixt, (0, 1), (TILE_M, 8)), ct.extract(mixt, (0, 2), (TILE_M, 8))), axis=1)
+        else:  # H == 2
+            comb_w = ct.extract(mixt, (0, 1), (TILE_M, 4))
+
+        dpost = ct.astype(ct.load(DPOST, index=(i, 0), shape=(TILE_M, H), padding_mode=PAD_ZERO), ct.float32)
+        spost = _sigmoid(post_w * s1 + b_post)
+        gz_post = ct.mul(2.0, dpost * spost * ct.sub(1.0, spost))
+        db_post = db_post + ct.sum(gz_post, axis=0, keepdims=True)
+        ds1 = ds1 + ct.sum(ct.sum(gz_post * post_w, axis=1, keepdims=True), axis=0, keepdims=True)
+        gw_post = gz_post * s1
+        csum = ct.sum(gw_post * post_w, axis=1, keepdims=True)
+        a_post = gw_post * r
+
+        # Recompute the softmax + Sinkhorn chain forward, parking each
+        # step's (output, divisor) in the tiny L2-resident scratch ...
+        cw3 = ct.reshape(comb_w, (TILE_M, H, H))
+        logits = cw3 * ct.reshape(s2, (1, 1, 1)) + b_comb
+        mx = ct.max(logits, axis=2, keepdims=True)
+        e = ct.exp(logits - mx)
+        sm = e / ct.sum(e, axis=2, keepdims=True)
+        y = sm + HC_EPS
+        t = ct.sum(y, axis=1, keepdims=True) + HC_EPS
+        y = y / t
+        ct.store(SKY, index=(i, 0), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
+        ct.store(SKT, index=(i, 0), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
+        for it in range(ITERS - 1):
+            t = ct.sum(y, axis=2, keepdims=True) + HC_EPS
+            y = y / t
+            ct.store(SKY, index=(i, 1 + 2 * it), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
+            ct.store(SKT, index=(i, 1 + 2 * it), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
+            t = ct.sum(y, axis=1, keepdims=True) + HC_EPS
+            y = y / t
+            ct.store(SKY, index=(i, 2 + 2 * it), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
+            ct.store(SKT, index=(i, 2 + 2 * it), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
+
+        # ... then reverse-mode through the iterations. For a step
+        # y = a / t with t = sum(a, axis) + eps:
+        #   g_a = (g_y - sum(g_y * y, axis)) / t.
+        # Divisors are clamped to 1e-30 only to keep zero-padded edge rows
+        # (whose grads are zero) from producing 0/0 NaNs; real divisors
+        # are >= hc_eps.
+        g = ct.reshape(
+            ct.astype(ct.load(DCOMB, index=(i, 0), shape=(TILE_M, HH), padding_mode=PAD_ZERO), ct.float32),
+            (TILE_M, H, H),
+        )
+        for it2 in range(ITERS - 1):
+            it = ITERS - 2 - it2
+            yk = ct.reshape(
+                ct.load(SKY, index=(i, 2 + 2 * it), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H)
+            )
+            tk = ct.maximum(
+                ct.reshape(
+                    ct.load(SKT, index=(i, 2 + 2 * it), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, 1, H)
+                ),
+                1e-30,
+            )
+            g = (g - ct.sum(g * yk, axis=1, keepdims=True)) / tk
+            yk = ct.reshape(
+                ct.load(SKY, index=(i, 1 + 2 * it), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H)
+            )
+            tk = ct.maximum(
+                ct.reshape(
+                    ct.load(SKT, index=(i, 1 + 2 * it), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, H, 1)
+                ),
+                1e-30,
+            )
+            g = (g - ct.sum(g * yk, axis=2, keepdims=True)) / tk
+        yk = ct.reshape(ct.load(SKY, index=(i, 0), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H))
+        tk = ct.maximum(
+            ct.reshape(ct.load(SKT, index=(i, 0), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, 1, H)),
+            1e-30,
+        )
+        g = (g - ct.sum(g * yk, axis=1, keepdims=True)) / tk
+        g = sm * (g - ct.sum(g * sm, axis=2, keepdims=True))  # softmax VJP
+
+        db_comb = db_comb + ct.reshape(ct.sum(g, axis=0, keepdims=True), (1, HH))
+        ds2 = ds2 + ct.reshape(
+            ct.sum(ct.sum(ct.sum(g * cw3, axis=2, keepdims=True), axis=1, keepdims=True), axis=0, keepdims=True),
+            (1, 1),
+        )
+        gw_comb = ct.reshape(g, (TILE_M, HH)) * s2
+        csum = csum + ct.sum(gw_comb * comb_w, axis=1, keepdims=True)
+        a_comb = gw_comb * r
+
+        # Assemble the fn-row-ordered coefficient row (pre columns zero;
+        # stage 1b overwrites them) and store once.
+        zH = ct.zeros((TILE_M, H), dtype=ct.float32)
+        if H == 4:
+            z8 = ct.zeros((TILE_M, 8), dtype=ct.float32)
+            afull = ct.cat(
+                (
+                    ct.cat((ct.cat((zH, a_post), axis=1), ct.extract(a_comb, (0, 0), (TILE_M, 8))), axis=1),
+                    ct.cat((ct.extract(a_comb, (0, 1), (TILE_M, 8)), z8), axis=1),
+                ),
+                axis=1,
+            )
+        else:  # H == 2
+            afull = ct.cat((ct.cat((zH, a_post), axis=1), a_comb), axis=1)
+        ct.store(A, index=(i, 0), tile=afull, allow_tma=False)
+
+        # Raw post+comb csum partial; stage 1b adds the pre part and applies
+        # rstd^2 / (H*D) for the final RMSNorm x-path coefficient.
+        ct.store(MISC, index=(i, 1), tile=csum, allow_tma=False)
+
+    # Per-CTA partials, fn-row order (host reduces in fixed order).
+    zHr = ct.zeros((1, H), dtype=ct.float32)
+    if H == 4:
+        z8r = ct.zeros((1, 8), dtype=ct.float32)
+        dbfull = ct.cat(
+            (
+                ct.cat((ct.cat((zHr, db_post), axis=1), ct.extract(db_comb, (0, 0), (1, 8))), axis=1),
+                ct.cat((ct.extract(db_comb, (0, 1), (1, 8)), z8r), axis=1),
+            ),
+            axis=1,
+        )
+    else:  # H == 2
+        dbfull = ct.cat((ct.cat((zHr, db_post), axis=1), db_comb), axis=1)
+    ct.store(DBP, index=(bid, 0), tile=dbfull, allow_tma=False)
+    z1 = ct.zeros((1, 1), dtype=ct.float32)
+    ct.store(
+        DSP,
+        index=(bid, 0),
+        tile=ct.cat((ct.cat((z1, ds1), axis=1), ct.cat((ds2, z1), axis=1)), axis=1),
+        allow_tma=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel HC1 backward, stage 1b (token-parallel, streams X and DCOL): the
+# d_pre reduction. Fills A's pre columns, the pre slots of MISC (final c and
+# the saved pre weights for stage 2), and the pre halves of d_base / d_scale.
+# Launched after stage 1a (same stream) so MISC col 1 is ready.
+# ---------------------------------------------------------------------------
+@ct.kernel(occupancy=1)
+def _hc_bwd_pre(
+    X,  # (M, H*D)
+    DCOL,  # (M, D) incoming grad
+    MIX,  # (M, NMIXP) saved
+    RSTD,  # (M,) saved
+    BASE,
+    SCALE,
+    A,  # (M, NMIXP): pre columns [0:H] written here
+    MISC,  # (M, 8): col 0 <- c (reads col 1 from stage 1a), cols 4:4+H <- pre
+    DBP,  # (G, H) fp32 per-CTA d_base pre-row partials
+    DSP,  # (G, 4) fp32 per-CTA d_scale partials [ds0, 0, 0, 0]
+    NCD,  # runtime: D // TILE_K
+    INV_HD,  # runtime: 1.0 / (H*D)
     TILE_M: ConstInt,
     TILE_K: ConstInt,
     H: ConstInt,
-    D: ConstInt,
     NMIXP: ConstInt,
-    ITERS: ConstInt,
     HC_EPS: ConstFloat,
-    HEAD: ConstInt,
 ):
     bid = ct.bid(0)
     nb = ct.num_blocks(0)
     M = X.shape[0]
     upper = (M + TILE_M - 1) // TILE_M
-    HD = H * D
-    NCD = D // TILE_K
-    HH = H * H
 
     bt = ct.astype(ct.load(BASE, index=(0,), shape=(NMIXP,), padding_mode=PAD_ZERO), ct.float32)
     b_pre = ct.reshape(ct.extract(bt, (0,), (H,)), (1, H))
     st = ct.astype(ct.load(SCALE, index=(0,), shape=(4,), padding_mode=PAD_ZERO), ct.float32)
     s0 = ct.reshape(ct.extract(st, (0,), (1,)), (1, 1))
-    if HEAD == 0:
-        b_post = ct.reshape(ct.extract(bt, (1,), (H,)), (1, H))
-        if H == 4:
-            b_comb = ct.reshape(ct.cat((ct.extract(bt, (1,), (8,)), ct.extract(bt, (2,), (8,))), axis=0), (1, H, H))
-        else:  # H == 2
-            b_comb = ct.reshape(ct.extract(bt, (1,), (4,)), (1, H, H))
-        s1 = ct.reshape(ct.extract(st, (1,), (1,)), (1, 1))
-        s2 = ct.reshape(ct.extract(st, (2,), (1,)), (1, 1))
 
     db_pre = ct.zeros((1, H), dtype=ct.float32)
-    db_post = ct.zeros((1, H), dtype=ct.float32)
-    db_comb = ct.zeros((1, HH), dtype=ct.float32)
     ds0 = ct.zeros((1, 1), dtype=ct.float32)
-    ds1 = ct.zeros((1, 1), dtype=ct.float32)
-    ds2 = ct.zeros((1, 1), dtype=ct.float32)
 
     for i in range(bid, upper, nb):
         # d_pre_h = sum_d dcol[m, d] * x[m, h, d]. Elementwise partial-product
@@ -313,152 +536,21 @@ def _hc_bwd_token(
         ds0 = ds0 + ct.sum(ct.sum(gz_pre * pre_w, axis=1, keepdims=True), axis=0, keepdims=True)
         gw_pre = gz_pre * s0
         csum = ct.sum(gw_pre * pre_w, axis=1, keepdims=True)
-        a_pre = gw_pre * r
+        ct.store(A, index=(i, 0), tile=gw_pre * r, allow_tma=False)  # pre columns [0:H]
         ct.store(MISC, index=(i, 4 // H), tile=spre + HC_EPS, allow_tma=False)  # (TILE_M, H) -> col 4
 
-        if HEAD == 0:
-            post_w = ct.extract(mixt, (0, 1), (TILE_M, H))
-            if H == 4:
-                comb_w = ct.cat((ct.extract(mixt, (0, 1), (TILE_M, 8)), ct.extract(mixt, (0, 2), (TILE_M, 8))), axis=1)
-            else:  # H == 2
-                comb_w = ct.extract(mixt, (0, 1), (TILE_M, 4))
-
-            dpost = ct.astype(ct.load(DPOST, index=(i, 0), shape=(TILE_M, H), padding_mode=PAD_ZERO), ct.float32)
-            spost = _sigmoid(post_w * s1 + b_post)
-            gz_post = ct.mul(2.0, dpost * spost * ct.sub(1.0, spost))
-            db_post = db_post + ct.sum(gz_post, axis=0, keepdims=True)
-            ds1 = ds1 + ct.sum(ct.sum(gz_post * post_w, axis=1, keepdims=True), axis=0, keepdims=True)
-            gw_post = gz_post * s1
-            csum = csum + ct.sum(gw_post * post_w, axis=1, keepdims=True)
-            a_post = gw_post * r
-
-            # Recompute the softmax + Sinkhorn chain forward, parking each
-            # step's (output, divisor) in the tiny L2-resident scratch ...
-            cw3 = ct.reshape(comb_w, (TILE_M, H, H))
-            logits = cw3 * ct.reshape(s2, (1, 1, 1)) + b_comb
-            mx = ct.max(logits, axis=2, keepdims=True)
-            e = ct.exp(logits - mx)
-            sm = e / ct.sum(e, axis=2, keepdims=True)
-            y = sm + HC_EPS
-            t = ct.sum(y, axis=1, keepdims=True) + HC_EPS
-            y = y / t
-            ct.store(SKY, index=(i, 0), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
-            ct.store(SKT, index=(i, 0), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
-            for it in range(ITERS - 1):
-                t = ct.sum(y, axis=2, keepdims=True) + HC_EPS
-                y = y / t
-                ct.store(SKY, index=(i, 1 + 2 * it), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
-                ct.store(SKT, index=(i, 1 + 2 * it), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
-                t = ct.sum(y, axis=1, keepdims=True) + HC_EPS
-                y = y / t
-                ct.store(SKY, index=(i, 2 + 2 * it), tile=ct.reshape(y, (TILE_M, HH)), allow_tma=False)
-                ct.store(SKT, index=(i, 2 + 2 * it), tile=ct.reshape(t, (TILE_M, H)), allow_tma=False)
-
-            # ... then reverse-mode through the iterations. For a step
-            # y = a / t with t = sum(a, axis) + eps:
-            #   g_a = (g_y - sum(g_y * y, axis)) / t.
-            # Divisors are clamped to 1e-30 only to keep zero-padded edge rows
-            # (whose grads are zero) from producing 0/0 NaNs; real divisors
-            # are >= hc_eps.
-            g = ct.reshape(
-                ct.astype(ct.load(DCOMB, index=(i, 0), shape=(TILE_M, HH), padding_mode=PAD_ZERO), ct.float32),
-                (TILE_M, H, H),
-            )
-            for it2 in range(ITERS - 1):
-                it = ITERS - 2 - it2
-                yk = ct.reshape(
-                    ct.load(SKY, index=(i, 2 + 2 * it), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H)
-                )
-                tk = ct.maximum(
-                    ct.reshape(
-                        ct.load(SKT, index=(i, 2 + 2 * it), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, 1, H)
-                    ),
-                    1e-30,
-                )
-                g = (g - ct.sum(g * yk, axis=1, keepdims=True)) / tk
-                yk = ct.reshape(
-                    ct.load(SKY, index=(i, 1 + 2 * it), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H)
-                )
-                tk = ct.maximum(
-                    ct.reshape(
-                        ct.load(SKT, index=(i, 1 + 2 * it), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, H, 1)
-                    ),
-                    1e-30,
-                )
-                g = (g - ct.sum(g * yk, axis=2, keepdims=True)) / tk
-            yk = ct.reshape(ct.load(SKY, index=(i, 0), shape=(TILE_M, HH), padding_mode=PAD_ZERO), (TILE_M, H, H))
-            tk = ct.maximum(
-                ct.reshape(ct.load(SKT, index=(i, 0), shape=(TILE_M, H), padding_mode=PAD_ZERO), (TILE_M, 1, H)),
-                1e-30,
-            )
-            g = (g - ct.sum(g * yk, axis=1, keepdims=True)) / tk
-            g = sm * (g - ct.sum(g * sm, axis=2, keepdims=True))  # softmax VJP
-
-            db_comb = db_comb + ct.reshape(ct.sum(g, axis=0, keepdims=True), (1, HH))
-            ds2 = ds2 + ct.reshape(
-                ct.sum(ct.sum(ct.sum(g * cw3, axis=2, keepdims=True), axis=1, keepdims=True), axis=0, keepdims=True),
-                (1, 1),
-            )
-            gw_comb = ct.reshape(g, (TILE_M, HH)) * s2
-            csum = csum + ct.sum(gw_comb * comb_w, axis=1, keepdims=True)
-            a_comb = gw_comb * r
-
-            # Assemble the full fn-row-ordered coefficient row and store once.
-            if H == 4:
-                z8 = ct.zeros((TILE_M, 8), dtype=ct.float32)
-                afull = ct.cat(
-                    (
-                        ct.cat((ct.cat((a_pre, a_post), axis=1), ct.extract(a_comb, (0, 0), (TILE_M, 8))), axis=1),
-                        ct.cat((ct.extract(a_comb, (0, 1), (TILE_M, 8)), z8), axis=1),
-                    ),
-                    axis=1,
-                )
-            else:  # H == 2
-                afull = ct.cat((ct.cat((a_pre, a_post), axis=1), a_comb), axis=1)
-        else:
-            if H == 4:
-                afull = ct.cat((a_pre, ct.zeros((TILE_M, 4), dtype=ct.float32)), axis=1)
-            else:  # H == 2
-                afull = ct.cat(
-                    (
-                        ct.cat((a_pre, ct.zeros((TILE_M, 2), dtype=ct.float32)), axis=1),
-                        ct.zeros((TILE_M, 4), dtype=ct.float32),
-                    ),
-                    axis=1,
-                )
-        ct.store(A, index=(i, 0), tile=afull, allow_tma=False)
-
-        # c = (rstd^2 / (H*D)) * sum_j g_mix_j * mix_j   (RMSNorm x-path coeff)
-        c = csum * r * r * (1.0 / HD)
+        # c = (rstd^2 / (H*D)) * sum_j g_mix_j * mix_j   (RMSNorm x-path
+        # coeff); the post+comb csum partial comes from stage 1a via MISC.
+        csum_pc = ct.load(MISC, index=(i, 1), shape=(TILE_M, 1), padding_mode=PAD_ZERO)
+        c = (csum + csum_pc) * r * r * INV_HD
         ct.store(MISC, index=(i, 0), tile=c, allow_tma=False)
 
-    # Per-CTA partials, fn-row order (host reduces in fixed order).
-    if HEAD == 0:
-        if H == 4:
-            z8r = ct.zeros((1, 8), dtype=ct.float32)
-            dbfull = ct.cat(
-                (
-                    ct.cat((ct.cat((db_pre, db_post), axis=1), ct.extract(db_comb, (0, 0), (1, 8))), axis=1),
-                    ct.cat((ct.extract(db_comb, (0, 1), (1, 8)), z8r), axis=1),
-                ),
-                axis=1,
-            )
-        else:  # H == 2
-            dbfull = ct.cat((ct.cat((db_pre, db_post), axis=1), db_comb), axis=1)
-    else:
-        if H == 4:
-            dbfull = ct.cat((db_pre, ct.zeros((1, 4), dtype=ct.float32)), axis=1)
-        else:  # H == 2
-            dbfull = ct.cat(
-                (ct.cat((db_pre, ct.zeros((1, 2), dtype=ct.float32)), axis=1), ct.zeros((1, 4), dtype=ct.float32)),
-                axis=1,
-            )
-    ct.store(DBP, index=(bid, 0), tile=dbfull, allow_tma=False)
+    ct.store(DBP, index=(bid, 0), tile=db_pre, allow_tma=False)
     z1 = ct.zeros((1, 1), dtype=ct.float32)
     ct.store(
         DSP,
         index=(bid, 0),
-        tile=ct.cat((ct.cat((ds0, ds1), axis=1), ct.cat((ds2, z1), axis=1)), axis=1),
+        tile=ct.cat((ct.cat((ds0, z1), axis=1), ct.cat((z1, z1), axis=1)), axis=1),
         allow_tma=False,
     )
 
@@ -476,10 +568,10 @@ def _hc_bwd_cols(
     MISC,  # (M, 8) from stage 1
     DX,  # (M, H*D) out, X dtype
     DFNP,  # (SPLITS, NMIXP, H*D) fp32 partials
+    NCD,  # runtime: D // TILE_K
     TILE_M: ConstInt,
     TILE_K: ConstInt,
     H: ConstInt,
-    D: ConstInt,
     NMIX: ConstInt,
     NMIXP: ConstInt,
     SPLITX: ConstInt,
@@ -489,7 +581,6 @@ def _hc_bwd_cols(
     ns = ct.num_blocks(1)
     M = X.shape[0]
     upper = (M + TILE_M - 1) // TILE_M
-    NCD = D // TILE_K
     h = kc // NCD  # which stream this column chunk belongs to
     kcd = kc - h * NCD
 
@@ -560,16 +651,15 @@ def _hc_combine_fwd(
     SUB,  # (M, D) sublayer output
     HS,  # (M, H*D) streams
     OUT,  # (M, H*D)
+    NCD,  # runtime: D // TILE_K
     TILE_M: ConstInt,
     TILE_K: ConstInt,
     H: ConstInt,
-    D: ConstInt,
 ):
     bid = ct.bid(0)
     nb = ct.num_blocks(0)
     M = SUB.shape[0]
     upper = (M + TILE_M - 1) // TILE_M
-    NCD = D // TILE_K
 
     for i in range(bid, upper, nb):
         # Round post/comb through the stream dtype first (upstream .to(dtype)).
@@ -622,17 +712,16 @@ def _hc_combine_bwd(
     DHS,  # (M, H*D) out (HS dtype)
     DPOST,  # (M, H) fp32 out
     DCOMB,  # (M, H*H) fp32 out
+    NCD,  # runtime: D // TILE_K
     TILE_M: ConstInt,
     TILE_K: ConstInt,
     H: ConstInt,
-    D: ConstInt,
     SPLITX: ConstInt,
 ):
     bid = ct.bid(0)
     nb = ct.num_blocks(0)
     M = SUB.shape[0]
     upper = (M + TILE_M - 1) // TILE_M
-    NCD = D // TILE_K
     HH = H * H
 
     for i in range(bid, upper, nb):
@@ -784,8 +873,11 @@ def _hc_supported(H: int, D: int) -> bool:
     return H in (2, 4) and _is_pow2(D) and D >= 128
 
 
-def _nmixp(H: int, head: bool) -> int:
-    nmix = H if head else (2 + H) * H
+def _nmixp(H: int) -> int:
+    """Padded mix width. Head calls use the same full (2+H)*H row layout as a
+    regular site (their fn/base rows zero-pad inside the tile loads), so this
+    depends on H only and head/site calls share every kernel binary."""
+    nmix = (2 + H) * H
     return 8 if nmix <= 8 else 32
 
 
@@ -808,7 +900,9 @@ def _hc1_fwd_cfg(M, D):
 
 def _hc1_bwd_cfg(M, D):
     tile_m = 4
-    tile_k = min(512, D)
+    # 512-wide tiles for the real model geometry (D=4096); a single 256-wide
+    # binary covers every smaller D so the unit-test matrix JITs one variant.
+    tile_k = 512 if D >= 2048 else min(256, D)
     g = min(get_sm_count(), _cdiv(M, tile_m))
     return tile_m, tile_k, g
 
@@ -837,16 +931,25 @@ class _FusedHyperConnectionFn(torch.autograd.Function):
         assert hc_mult == H
         M = B * S
         x2 = x.contiguous().view(M, H * D)
-        fn_c = fn.contiguous()
-        nmixp = _nmixp(H, head)
+        # Params go through the kernels in fp32 always. Upstream does the
+        # same (`F.linear(flat, self.fn.float())`), so this is bit-parity —
+        # and it sidesteps a hard tileiras codegen crash ("Return code 5,
+        # failed to compile Tile IR program") on the bf16-fn H=2 (NMIXP=8)
+        # specialization of _hc_bwd_cols, hit when a model is blanket-cast
+        # to bf16 (the real model keeps these params fp32 via
+        # _keep_in_fp32_modules_strict). No-ops for fp32 params.
+        fn_c = fn.contiguous().float()
+        base_f = base.float()
+        scale_f = scale.float()
+        nmixp = _nmixp(H)
 
         dev = x.device
         f32 = torch.float32
-        if head:
-            post = comb = torch.empty(1, 1, dtype=f32, device=dev)  # dummies, traced out
-        else:
-            post = torch.empty(M, H, dtype=f32, device=dev)
-            comb = torch.empty(M, H * H, dtype=f32, device=dev)
+        # Allocated even for head calls (whose fn/base/scale rows zero-pad in
+        # the kernel): the post/comb outputs are garbage there and discarded,
+        # but sharing the site binaries avoids a second set of JIT variants.
+        post = torch.empty(M, H, dtype=f32, device=dev)
+        comb = torch.empty(M, H * H, dtype=f32, device=dev)
         col = torch.empty(M, D, dtype=x.dtype, device=dev)
         mix = torch.empty(M, nmixp, dtype=f32, device=dev)
         rstd = torch.empty(M, dtype=f32, device=dev)
@@ -860,28 +963,34 @@ class _FusedHyperConnectionFn(torch.autograd.Function):
             (
                 x2,
                 fn_c,
-                base,
-                scale,
+                base_f,
+                scale_f,
                 post,
                 comb,
-                col,
                 mix,
                 rstd,
+                H * D // tile_k,
+                int(iters),
+                1.0 / (H * D),
                 tile_m,
                 tile_k,
                 H,
-                D,
                 nmixp,
-                int(iters),
                 float(rms_eps),
                 float(hc_eps),
-                1 if head else 0,
                 _splitx(x.dtype),
             ),
         )
+        ct.launch(
+            stream,
+            (g,),
+            _hc_collapse_fwd,
+            (x2, mix, base_f, scale_f, col, D // tile_k, tile_m, tile_k, H, nmixp, float(hc_eps)),
+        )
 
-        ctx.save_for_backward(x2, fn_c, base, scale, mix, rstd)
+        ctx.save_for_backward(x2, fn_c, base_f, scale_f, mix, rstd)
         ctx.dims = (B, S, H, D, int(iters), float(hc_eps), bool(head))
+        ctx.param_dtypes = (fn.dtype, base.dtype, scale.dtype)
         if head:
             return col.view(B, S, D)
         return post.view(B, S, H), comb.view(B, S, H, H), col.view(B, S, D)
@@ -894,57 +1003,82 @@ class _FusedHyperConnectionFn(torch.autograd.Function):
         HH = H * H
         dev = x2.device
         f32 = torch.float32
-        nmixp = _nmixp(H, head)
-        nmix = H if head else (2 + H) * H
+        nmixp = _nmixp(H)
+        nmix = (2 + H) * H  # full site layout; head grads are sliced below
 
         if head:
             (dcol,) = grads
-            dpost = dcomb = torch.empty(1, 1, dtype=f32, device=dev)
-            sky = skt = torch.empty(1, 1, dtype=f32, device=dev)
+            # Zero post/comb grads: every gradient the shared kernels emit is
+            # then exactly the head's pre-group gradient.
+            dpost = torch.zeros(M, H, dtype=f32, device=dev)
+            dcomb = torch.zeros(M, HH, dtype=f32, device=dev)
         else:
             dpost, dcomb, dcol = grads
             dpost = dpost.contiguous().view(M, H).to(f32)
             dcomb = dcomb.contiguous().view(M, HH).to(f32)
-            nsteps = 2 * iters - 1
-            sky = torch.empty(M, nsteps * HH, dtype=f32, device=dev)
-            skt = torch.empty(M, nsteps * H, dtype=f32, device=dev)
+        nsteps = 2 * iters - 1
+        sky = torch.empty(M, nsteps * HH, dtype=f32, device=dev)
+        skt = torch.empty(M, nsteps * H, dtype=f32, device=dev)
         dcol = dcol.contiguous().view(M, D)
 
         a = torch.empty(M, nmixp, dtype=f32, device=dev)
         misc = torch.empty(M, 8, dtype=f32, device=dev)
 
         tile_m, tile_k, g = _hc1_bwd_cfg(M, D)
-        dbp = torch.empty(g, nmixp, dtype=f32, device=dev)
-        dsp = torch.empty(g, 4, dtype=f32, device=dev)
+        dbp_s = torch.empty(g, nmixp, dtype=f32, device=dev)
+        dsp_s = torch.empty(g, 4, dtype=f32, device=dev)
+        dbp_p = torch.empty(g, H, dtype=f32, device=dev)
+        dsp_p = torch.empty(g, 4, dtype=f32, device=dev)
 
         stream = torch.cuda.current_stream()
+        # Stage 1a (sinkhorn / post+comb, tiny bandwidth) then 1b (d_pre
+        # sweep over X and DCOL); 1b consumes 1a's MISC col-1 partial.
         ct.launch(
             stream,
             (g,),
-            _hc_bwd_token,
+            _hc_bwd_sink,
             (
-                x2,
                 mix,
                 rstd,
                 dpost,
                 dcomb,
-                dcol,
                 base,
                 scale,
                 a,
                 misc,
                 sky,
                 skt,
-                dbp,
-                dsp,
+                dbp_s,
+                dsp_s,
+                int(iters),
+                tile_m,
+                H,
+                nmixp,
+                hc_eps,
+            ),
+        )
+        ct.launch(
+            stream,
+            (g,),
+            _hc_bwd_pre,
+            (
+                x2,
+                dcol,
+                mix,
+                rstd,
+                base,
+                scale,
+                a,
+                misc,
+                dbp_p,
+                dsp_p,
+                D // tile_k,
+                1.0 / (H * D),
                 tile_m,
                 tile_k,
                 H,
-                D,
                 nmixp,
-                iters,
                 hc_eps,
-                1 if head else 0,
             ),
         )
 
@@ -955,19 +1089,23 @@ class _FusedHyperConnectionFn(torch.autograd.Function):
             stream,
             (nch, splits),
             _hc_bwd_cols,
-            (x2, fn, dcol, a, misc, dx, dfnp, tile_m2, tile_k2, H, D, nmix, nmixp, _splitx(x2.dtype)),
+            (x2, fn, dcol, a, misc, dx, dfnp, D // tile_k2, tile_m2, tile_k2, H, nmix, nmixp, _splitx(x2.dtype)),
         )
 
-        # Deterministic fixed-order final reduces (no float atomics).
-        dfn = dfnp.sum(0)[:nmix]
-        dbase = dbp.sum(0)[:nmix]
-        dscale = dsp.sum(0)[: (1 if head else 3)]
+        # Deterministic fixed-order final reduces (no float atomics). Slicing
+        # to the actual parameter sizes drops the zero-padded rows for head
+        # calls (fn is (H, H*D), base (H,), scale (1,) there).
+        dfn = dfnp.sum(0)[: fn.shape[0]]
+        dbase_full = dbp_s.sum(0)
+        dbase_full[:H] = dbase_full[:H] + dbp_p.sum(0)  # sink wrote zeros in the pre slots
+        dbase = dbase_full[: base.shape[0]]
+        dscale = (dsp_s.sum(0) + dsp_p.sum(0))[: scale.shape[0]]
 
         return (
             dx.view(B, S, H, D),
-            dfn.to(fn.dtype),
-            dbase.to(base.dtype),
-            dscale.to(scale.dtype),
+            dfn.to(ctx.param_dtypes[0]),
+            dbase.to(ctx.param_dtypes[1]),
+            dscale.to(ctx.param_dtypes[2]),
             None,
             None,
             None,
@@ -991,7 +1129,7 @@ class _FusedHCCombineFn(torch.autograd.Function):
 
         tile_m, tile_k, g = _combine_cfg(M, D)
         stream = torch.cuda.current_stream()
-        ct.launch(stream, (g,), _hc_combine_fwd, (post_c, comb_c, sub_c, hs_c, out, tile_m, tile_k, H, D))
+        ct.launch(stream, (g,), _hc_combine_fwd, (post_c, comb_c, sub_c, hs_c, out, D // tile_k, tile_m, tile_k, H))
 
         ctx.save_for_backward(post_c, comb_c, sub_c, hs_c)
         ctx.dims = (B, S, H, D)
@@ -1015,7 +1153,7 @@ class _FusedHCCombineFn(torch.autograd.Function):
             stream,
             (g,),
             _hc_combine_bwd,
-            (gout_c, post, comb, sub, hs, dsub, dhs, dpost, dcomb, tile_m, tile_k, H, D, _splitx(hs.dtype)),
+            (gout_c, post, comb, sub, hs, dsub, dhs, dpost, dcomb, D // tile_k, tile_m, tile_k, H, _splitx(hs.dtype)),
         )
         return (
             dpost.view(B, S, H).to(post.dtype),

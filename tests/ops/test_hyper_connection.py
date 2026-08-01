@@ -90,20 +90,31 @@ def test_hyper_connection_matches_upstream():
     Small shapes only (test-runtime budget); the kernels are shape-generic,
     and the real D=4096 / S=8192 geometry is exercised by
     tests/benchmarks/kernel/hyper_connection.py.
+
+    JIT-compile budget: chunk counts and Sinkhorn iterations are runtime
+    kernel args, so D / iters variations below reuse binaries; distinct
+    compiles come only from (hc_mult, dtype) — and from M % TILE_M
+    divisibility, which cuTile specializes on. Every case here uses an odd
+    token count on purpose: that compiles only the predicated (superset)
+    binaries. The TILE_M-aligned variants are covered end-to-end by
+    tests/ops/test_deepseek_v4_patches.py (M=256) and by the D=4096 S=8192
+    kernel benchmark.
     """
-    _run_case(1, 512, 512, 4, 20, torch.float32)
     _run_case(2, 333, 512, 4, 20, torch.float32)  # odd S
+    _run_case(1, 127, 256, 4, 5, torch.float32)  # reuses the H=4 binaries
     _run_case(2, 257, 256, 2, 5, torch.float32)  # smoke-config geometry, odd S
-    _run_case(1, 128, 256, 4, 5, torch.float32)
-    _run_case(2, 65, 256, 2, 20, torch.float32)
+    _run_case(2, 65, 256, 2, 20, torch.float32)  # reuses the H=2 binaries
     print("✓ fused_hyper_connection matches upstream (fp32)")
 
 
 def test_hyper_connection_bf16():
     """bf16 streams: params stay fp32 (as in the real model); outputs at bf16
-    rounding level, fp32 outputs (post/comb) and param grads stay tight."""
+    rounding level, fp32 outputs (post/comb) and param grads stay tight.
+
+    hc_mult=2 bf16 is exercised end-to-end (patched tiny model, fwd+bwd grad
+    comparison) by tests/ops/test_deepseek_v4_patches.py; skipping it here
+    keeps the JIT budget inside the suite's runtime target."""
     _run_case(1, 511, 512, 4, 20, torch.bfloat16)
-    _run_case(2, 128, 256, 2, 5, torch.bfloat16)
     print("✓ fused_hyper_connection matches upstream (bf16)")
 
 
@@ -112,10 +123,9 @@ def test_hc_combine_matches_upstream():
     from bastile.ops.hyper_connection import fused_hc_combine
 
     for B, S, D, H, dtype in [
-        (1, 512, 512, 4, torch.float32),
-        (2, 333, 512, 4, torch.float32),  # odd S
+        (2, 333, 512, 4, torch.float32),  # odd S (see JIT-budget note above)
         (2, 257, 256, 2, torch.float32),
-        (1, 512, 512, 4, torch.bfloat16),
+        (1, 511, 512, 4, torch.bfloat16),
     ]:
         torch.manual_seed(2000 + B + S + D + H)
         post = torch.randn(B, S, H, device="cuda").requires_grad_(True)
@@ -152,9 +162,9 @@ def test_hyper_head_matches_upstream():
     from bastile.ops.hyper_connection import fused_hyper_head
 
     for B, S, D, H, dtype in [
-        (1, 512, 512, 4, torch.float32),
+        (1, 333, 512, 4, torch.float32),  # reuses the site binaries (no HEAD variants exist)
         (2, 257, 256, 2, torch.float32),
-        (1, 333, 512, 4, torch.bfloat16),
+        (1, 511, 512, 4, torch.bfloat16),
     ]:
         torch.manual_seed(3000 + B + S + D + H)
         cfg = _HCConfig(D, H, 5)

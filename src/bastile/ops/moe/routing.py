@@ -252,6 +252,24 @@ _cfg_cache: dict = {}
 
 _SCAN_TILE_B = 32  # rows of the histogram the scan CTA folds in at a time
 
+# The scatter kernel's one-hot rank tile is (tile_s, tile_e) fp32 and the scan
+# kernel streams (tile_b, tile_e) fp32 rows; both must stay within the SMEM
+# budget. 16384 elements (64 KB fp32) is the largest size validated across the
+# MoE shapes (128 experts x 128 rows), so wide-bin users (CSA dKV routing at
+# tile_e = 2048) shrink the row tile instead: tile_s = 8, tile_b = 8. Bins at
+# or below 256 keep the exact pre-existing tile choices/codegen.
+_MAX_TILE_ELEMS = 16384
+
+
+def _row_tiles_for(tile_e: int) -> tuple[int, int]:
+    """(tile_s, scan_tile_b) for a histogram width of ``tile_e`` bins."""
+    if tile_e <= 128:
+        return 128, _SCAN_TILE_B
+    if tile_e <= 256:
+        return 64, _SCAN_TILE_B
+    budget = max(8, _MAX_TILE_ELEMS // tile_e)
+    return budget, min(_SCAN_TILE_B, budget)
+
 
 def _blocks_for(s: int, tile_s: int) -> int:
     return max(1, min(get_sm_count(), (s + tile_s - 1) // tile_s))
@@ -278,7 +296,7 @@ def build_routing(top_k_index: Tensor, num_experts: int, tile_m: int | None = No
         ids = ids.contiguous()
 
     tile_e = next_power_of_2(num_experts)
-    tile_s = 64 if tile_e > 128 else 128
+    tile_s, scan_tile_b = _row_tiles_for(tile_e)
     nblocks = _blocks_for(s, tile_s)
 
     counts = torch.zeros((nblocks, tile_e), device=device, dtype=torch.int32)
@@ -293,7 +311,7 @@ def build_routing(top_k_index: Tensor, num_experts: int, tile_m: int | None = No
         perm = torch.empty(s, device=device, dtype=torch.int32)
         row_src = torch.empty(s, device=device, dtype=torch.int32)
         inv_perm = torch.empty(s, device=device, dtype=torch.int32)
-        ct.launch(stream, (1,), _scan_kernel, (counts, block_base, offsets_buf, nblocks, _SCAN_TILE_B, tile_e))
+        ct.launch(stream, (1,), _scan_kernel, (counts, block_base, offsets_buf, nblocks, scan_tile_b, tile_e))
     else:
         if tile_m & (tile_m - 1):
             raise ValueError(f"tile_m must be a power of two, got {tile_m}")
@@ -314,7 +332,7 @@ def build_routing(top_k_index: Tensor, num_experts: int, tile_m: int | None = No
                 offsets_buf,
                 offsets_padded_buf,
                 nblocks,
-                _SCAN_TILE_B,
+                scan_tile_b,
                 tile_e,
                 tile_m,
                 s_pad,
