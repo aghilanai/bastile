@@ -20,6 +20,8 @@ Architecture Notes:
   The GEMMs use cuBLAS via torch.mm for peak TensorCore throughput.
 """
 
+import math
+
 import cuda.tile as ct
 import torch
 import torch.nn.functional as F
@@ -31,6 +33,10 @@ from .utils import get_sm_count
 ConstInt = ct.Constant[int]
 
 _ALIGN = 8  # GEMM alignment
+
+# exp(x) == exp2(x * log2(e)); exp2 with flush_to_zero skips the IEEE denormal
+# microcode path and maps to the fast SFU instruction on Blackwell.
+_LOG2E = math.log2(math.e)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -71,14 +77,15 @@ def _ce_online_kernel(
 
         for c in range(num_chunks):
             cols = ct.add(ct.full((TILE_V,), c * TILE_V, dtype=ct.int32), col_base)
-            chunk = ct.gather(logits, (row, cols), check_bounds=True, padding_value=-1e30)
+            chunk = ct.gather(logits, (row, cols), check_bounds=True, padding_value=-1e30, latency=2)
             chunk_f32 = ct.astype(chunk, ct.float32)
 
             # Online update: track (max, sum_exp) jointly
             c_max = ct.max(chunk_f32, 0, keepdims=True)
             new_max = ct.maximum(row_max, c_max)
-            sum_exp = ct.mul(sum_exp, ct.exp(ct.sub(row_max, new_max)))
-            exp_c = ct.exp(ct.sub(chunk_f32, new_max))
+            log2e = ct.full((1,), _LOG2E, dtype=ct.float32)
+            sum_exp = ct.mul(sum_exp, ct.exp2(ct.mul(ct.sub(row_max, new_max), log2e), flush_to_zero=True))
+            exp_c = ct.exp2(ct.mul(ct.sub(chunk_f32, new_max), ct.full((TILE_V,), _LOG2E, dtype=ct.float32)), flush_to_zero=True)
             sum_exp = ct.add(sum_exp, ct.sum(exp_c, 0, keepdims=True))
             row_max = new_max
 
@@ -90,13 +97,18 @@ def _ce_online_kernel(
         ct.store(loss_out, index=(row,), tile=loss, allow_tma=False)
 
         # ── Pass 2: Write probs = exp(x − max) / sum_exp ──
-        inv_sum = ct.truediv(ct.full((1,), 1.0, dtype=ct.float32), sum_exp)
+        inv_sum = ct.truediv(
+            ct.full((1,), 1.0, dtype=ct.float32), sum_exp, rounding_mode=ct.RoundingMode.APPROX, flush_to_zero=True
+        )
 
         for c in range(num_chunks):
             cols = ct.add(ct.full((TILE_V,), c * TILE_V, dtype=ct.int32), col_base)
-            chunk = ct.gather(logits, (row, cols), check_bounds=True, padding_value=-1e30)
+            chunk = ct.gather(logits, (row, cols), check_bounds=True, padding_value=-1e30, latency=2)
             chunk_f32 = ct.astype(chunk, ct.float32)
-            probs = ct.mul(ct.exp(ct.sub(chunk_f32, row_max)), inv_sum)
+            probs = ct.mul(
+                ct.exp2(ct.mul(ct.sub(chunk_f32, row_max), ct.full((TILE_V,), _LOG2E, dtype=ct.float32)), flush_to_zero=True),
+                inv_sum,
+            )
             ct.scatter(logits, (row, cols), ct.astype(probs, logits.dtype), check_bounds=True)
 
 
