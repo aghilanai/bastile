@@ -70,7 +70,6 @@ import cuda.tile as ct
 import torch
 from torch import Tensor
 
-from .moe.routing import build_routing
 from .utils import next_power_of_2
 
 ConstInt = ct.Constant[int]
@@ -78,6 +77,10 @@ ConstFloat = ct.Constant[float]
 PAD_ZERO = ct.PaddingMode.ZERO
 _LOG2E = 1.4426950408889634
 _NEG_INF = float("-inf")
+# dKV pass-B segment-sum tiles: ROWS staged rows folded per iteration over a
+# COLS-wide output slice (bandwidth-bound streaming; grid = entries x D/COLS).
+_DKV_SUM_ROWS = 64
+_DKV_SUM_COLS = 128
 
 
 @ct.kernel
@@ -360,15 +363,49 @@ def eager_csa_reference(
 # The raw-kv window segment is dense/banded (key s is seen exactly by queries
 # t in [s, s + window)), so its dkv is a banded kernel over (key tile x query
 # tile x head) with a single fp32 accumulator per key tile — one writer,
-# deterministic. The gathered segment's dkv is irregular, so the (query,
-# picked-entry) pairs are counting-sorted entry-major with
-# ``moe.routing.build_routing`` (num_experts = B * T_c bins; the forward's -1
-# pick sentinels are remapped to B * T_c, routing's own >= num_experts EP
-# sentinel) at ``tile_m = 32`` so every 32-pair m-tile lies inside one entry
-# group; a gather-prologue pass (the ``experts.py`` F1/B0 pattern) turns each
-# m-tile into one fp32 partial [D], and a per-entry pass reduces the group's
-# partials in fixed ascending tile order. No float atomics anywhere; every
-# reduction has a fixed order, so all grads are bit-deterministic run to run.
+# deterministic. The gathered segment's dkv is irregular; the first cut
+# (per-(m-tile, entry) rank-1 partials over an entry-major counting sort) was
+# latency-bound at 6.25% occupancy and re-gathered each token's full [H, D]
+# q/dO once per PAIR (~65 KB/pair, ~90% of the whole fwd+bwd wall time), so it
+# was reworked into the design doc §6.3 staged two-pass form:
+#
+#   Pass A (fused into the dq kernel): per gathered tile the dq kernel already
+#   holds p and ds = scale * p * (dO.k - Delta) for all H heads; two extra
+#   transposed MMAs turn them into the tile's per-pair dKV contribution rows
+#     contrib[j, :] = sum_h p[h, j] * dO_th + ds[h, j] * q_th   ([BLOCK_G, D])
+#   — a real tensor-core shape (M = BLOCK_G pairs, K = H, N = D) — stored bf16
+#   at the pair's PLAIN flat index (sequential tile store; one writer per
+#   row). Staging cost: [B*S*topk, D] bf16 (4.3 GB at the S=8192 Flash
+#   geometry) — traded for turning ~270 GB of per-pair re-gather traffic into
+#   ~2x4.5 GB of streaming writes/reads. A/B'd at S=4096: scattering directly
+#   to the sorted position instead was neutral on dq (the store is not its
+#   limiter) but costs an extra inv_perm gather; fp32 staging was also
+#   speed-neutral and 2x the memory (error margins stay 2-3x under the bars
+#   with bf16).
+#
+#   Pass B (``_csa_bwd_dkv_entry_sum``): d_comp[e] = fixed-order (ascending
+#   sorted position) fp32 sum over the entry's contiguous run of sorted
+#   positions, gathering each pair's staged row through ``perm``; one program
+#   per (entry, column tile) is the single writer of its output. The sort is
+#   ``torch.argsort(stable=True)`` over entry ids (-1 sentinels remapped to
+#   B * T_c so they sort past the last group and are never read): a stable
+#   sort by entry id produces the BIT-IDENTICAL permutation to
+#   ``moe.routing.build_routing``'s stable counting sort, but the latter's
+#   scatter kernel at B * T_c bins measured 6.3 ms at S=4096 (design-doc risk
+#   #2) vs ~0.3 ms for the cub radix path.
+#
+# No float atomics anywhere; every reduction has a fixed order, so all grads
+# are bit-deterministic run to run. Never-picked entries have empty runs and
+# get exactly-zero gradients.
+#
+# Measured (GB200, Flash geometry, B=1, fwd+bwd vs bf16 eager autograd):
+# S=4096 56.7 -> 53.9 ms (1.1x), S=8192 190.7 -> 115.9 ms (1.6x); the first
+# cut was 0.08-0.11x. Remaining limiter (ncu, S=4096): the dq(+pass A) kernel
+# at ~34 ms — 131 KB static SMEM -> 1 CTA/SM, 6.25% occupancy, long-scoreboard
+# stalls on the serial gather->mma chain (compute 7.8%, DRAM 21%); occupancy=2
+# and latency=10 hints measured neutral, half-D contrib accumulators 1.8x
+# worse. Next headroom is restructuring the per-token kernels (fwd + dq), not
+# the dKV path.
 #
 # Tile-shape note: the dq kernel re-runs the forward's gathered-tile softmax
 # recompute chain, so its gather tiles MUST stay at 64 rows (the (128, 512)
@@ -404,10 +441,12 @@ def _csa_bwd_dq(
     do,  # (B, S, H, D) bf16
     lse,  # (B, S, H) fp32 base-2, sink included
     delta,  # (B, S, H) fp32
+    staged,  # (B * S * TOPK, D) bf16 out: per-pair dkv contribution rows, pair order
     dq,  # (B, H, S, D) bf16 out
     SCALE_LOG2E: ConstFloat,
     SCALE: ConstFloat,
     T_C: ConstInt,
+    S: ConstInt,
     WINDOW: ConstInt,
     TOPK: ConstInt,
     H: ConstInt,
@@ -417,7 +456,14 @@ def _csa_bwd_dq(
     NUM_W_TILES: ConstInt,
 ):
     """dq[t] = scaling * sum_keys p * (dO.k - Delta) * k — forward's exact loop
-    structure with p recomputed from the saved LSE instead of online (m, l)."""
+    structure with p recomputed from the saved LSE instead of online (m, l).
+
+    Fused dKV pass A: the gathered-tile loop already holds p and ds for all H
+    heads, so two extra transposed MMAs produce the tile's per-pair dKV
+    contribution rows (p^T @ dO + ds^T @ q, [BLOCK_G, D] fp32), stored at the
+    pair's PLAIN flat index (single writer per staging row; the entry-major
+    permutation is applied by pass B's gather instead, keeping this
+    latency-bound kernel's stores sequential)."""
     t = ct.bid(0)
     b = ct.bid(1)
 
@@ -474,7 +520,19 @@ def _csa_bwd_dq(
         p = ct.exp2(ct.sub(s, lse_t), flush_to_zero=True)
         g = ct.mma(dot, kt, ct.zeros((H, BLOCK_G), dtype=ct.float32))
         ds = ct.mul(ct.mul(p, ct.sub(g, dl_t)), scale_t)
-        acc = ct.mma(ct.astype(ds, ct.bfloat16), k, acc)
+        p16 = ct.astype(p, ct.bfloat16)
+        ds16 = ct.astype(ds, ct.bfloat16)
+        acc = ct.mma(ds16, k, acc)
+
+        # dKV pass A: per-pair contribution rows for this tile's picks, stored
+        # contiguously in plain pair order (a sequential tile store; pass B
+        # applies the entry-major permutation on its bandwidth-bound side).
+        # Invalid picks have p == ds == 0 and store exact-zero rows. A/B'd
+        # alternatives at S=4096: scatter directly to the sorted position
+        # (34.6 ms dq) and two half-D contrib accumulators + scatter (62.7 ms).
+        contrib = ct.mma(ct.transpose(p16), dot, ct.zeros((BLOCK_G, D), dtype=ct.float32))
+        contrib = ct.mma(ct.transpose(ds16), qt, contrib)
+        ct.store(staged, index=((b * S + t) * (TOPK // BLOCK_G) + gi, 0), tile=ct.astype(contrib, staged.dtype))
 
     # The sink contributes to the denominator only (already inside lse) and
     # carries no key/value, so it adds nothing to dq.
@@ -488,24 +546,28 @@ def _csa_bwd_dkv_win(
     do,  # (B, S, H, D) bf16
     lse,  # (B, S, H) fp32
     delta,  # (B, S, H) fp32
-    d_kv,  # (B, S_bk_pad, D) bf16 out (rows >= S are exact zeros)
+    d_kv,  # (HC, B, S_bk_pad, D) fp32 out head-chunk partials (rows >= S exact zeros)
     SCALE_LOG2E: ConstFloat,
     SCALE: ConstFloat,
     S: ConstInt,
     WINDOW: ConstInt,
-    H: ConstInt,
+    H_CHUNK: ConstInt,  # heads folded per program (H = HC * H_CHUNK)
     D: ConstInt,
     BK: ConstInt,  # key tile rows (== query tile rows)
     NQT: ConstInt,  # cdiv(BK + WINDOW - 1, BK): query tiles a key tile can see
 ):
     """Banded window dkv: key s receives from queries t in [s, s + window).
 
-    One program owns a BK-key tile and walks its (query tile x head) band in a
-    fixed order, accumulating dV + dK into a single fp32 accumulator (K == V),
-    so each output row has exactly one writer — deterministic, no atomics.
+    One program owns a (BK-key tile, head chunk) and walks its (query tile x
+    head) sub-band in a fixed order, accumulating dV + dK into a single fp32
+    accumulator (K == V) — each partial row has exactly one writer, and the
+    host merges the head-chunk partials in fixed ascending order
+    (deterministic, no atomics). The head split exists because a key-tile-only
+    grid is just S / BK programs (64 at S=4096) — starving the GPU.
     """
     sblk = ct.bid(0)
     b = ct.bid(1)
+    hc = ct.bid(2)
 
     k = ct.reshape(ct.load(kv, index=(b, sblk, 0), shape=(1, BK, D), padding_mode=PAD_ZERO), (BK, D))
     kt = ct.transpose(k)
@@ -528,7 +590,8 @@ def _csa_bwd_dkv_win(
         )
         neg = ct.full((BK, BK), _NEG_INF, dtype=ct.float32)
 
-        for h in range(H):
+        for hh in range(H_CHUNK):
+            h = hc * H_CHUNK + hh
             qh = ct.reshape(ct.load(q, index=(b, h, tq, 0), shape=(1, 1, BK, D), padding_mode=PAD_ZERO), (BK, D))
             doh = ct.reshape(ct.load(do, index=(b, tq, h, 0), shape=(1, BK, 1, D), padding_mode=PAD_ZERO), (BK, D))
             lse_h = ct.reshape(ct.load(lse, index=(b, tq, h), shape=(1, BK, 1), padding_mode=PAD_ZERO), (BK, 1))
@@ -544,124 +607,49 @@ def _csa_bwd_dkv_win(
             acc = ct.mma(ct.transpose(ct.astype(p, ct.bfloat16)), doh, acc)
             acc = ct.mma(ct.transpose(ct.astype(ds, ct.bfloat16)), qh, acc)
 
-    ct.store(d_kv, index=(b, sblk, 0), tile=ct.reshape(ct.astype(acc, d_kv.dtype), (1, BK, D)), allow_tma=False)
-
-
-@ct.function
-def _entry_of_tile(offsets_padded, tile_base: int, TILE_E: ConstInt, NUM_ENTRIES: ConstInt) -> int:
-    """Entry owning the m-tile at ``tile_base`` (experts.py's group lookup)."""
-    offs = ct.load(offsets_padded, index=(0,), shape=(TILE_E,), padding_mode=PAD_ZERO)
-    behind = ct.where(ct.less_equal(offs, ct.full((TILE_E,), tile_base, dtype=ct.int32)), 1, 0)
-    e = ct.sum(behind, axis=0)
-    return min(e.item(), NUM_ENTRIES - 1)
+    ct.store(d_kv, index=(hc, b, sblk, 0), tile=ct.reshape(acc, (1, 1, BK, D)), allow_tma=False)
 
 
 @ct.kernel
-def _csa_bwd_dkv_gather_partial(
-    q2d,  # (B * H * S, D) bf16 view of q
-    do2d,  # (B * S * H, D) bf16 view of grad_o
-    comp,  # (B * T_c, D) bf16
-    lse2d,  # (B * S, H) fp32
-    delta2d,  # (B * S, H) fp32
-    row_src,  # (s_pad,) int32: sorted pair -> flat token b * S + t (-1 holes)
-    offsets_padded,  # (TILE_E,) int32 padded inclusive group ends
-    partials,  # (s_pad / TILE_P, D) fp32 out: per-m-tile partial dkv
-    SCALE_LOG2E: ConstFloat,
-    SCALE: ConstFloat,
-    T_C: ConstInt,
-    S: ConstInt,
-    H: ConstInt,
-    D: ConstInt,
-    TILE_P: ConstInt,  # pairs per m-tile == routing tile_m
-    TILE_E: ConstInt,
-    NUM_ENTRIES: ConstInt,  # B * T_c
-):
-    """Per-m-tile partial dkv of one compressed entry (gather-prologue pass).
-
-    The padded routing layout guarantees the whole tile belongs to one entry,
-    so the program resolves its entry once, re-gathers the TILE_P pair rows'
-    q/dO per head, recomputes p from the saved LSE, and folds everything into
-    a single [1, D] fp32 partial via fixed-shape mmas — deterministic.
-    """
-    m = ct.bid(0)
-    rows_flat = ct.astype(ct.load(row_src, index=(m,), shape=(TILE_P,), padding_mode=PAD_ZERO), ct.int32)
-    ghost = ct.max(rows_flat, axis=0)
-    if ghost.item() < 0:
-        # Pure padding tile (holes / ghost tail): contributes exact zeros.
-        ct.store(partials, index=(m, 0), tile=ct.zeros((1, D), dtype=ct.float32), allow_tma=False)
-        return
-
-    e = _entry_of_tile(offsets_padded, m * TILE_P, TILE_E, NUM_ENTRIES)
-    bb = e // T_C
-    kf = ct.load(comp, index=(e, 0), shape=(1, D), padding_mode=PAD_ZERO)  # (1, D) bf16
-    kcol = ct.transpose(kf)  # (D, 1)
-
-    rows = ct.reshape(rows_flat, (TILE_P, 1))
-    valid = ct.greater_equal(rows, ct.zeros((TILE_P, 1), dtype=ct.int32))
-    neg = ct.full((TILE_P, 1), -1, dtype=ct.int32)
-    t_rows = ct.sub(rows, ct.full((TILE_P, 1), bb * S, dtype=ct.int32))
-    col_d = ct.reshape(ct.arange(D, dtype=ct.int32), (1, D))
-    zero_p = ct.zeros((TILE_P, 1), dtype=ct.float32)
-
-    acc = ct.zeros((1, D), dtype=ct.float32)
-    for h in range(H):
-        # Hole rows must stay at -1 so the gathers pad exact zeros.
-        qrow = ct.where(valid, ct.add(t_rows, ct.full((TILE_P, 1), (bb * H + h) * S, dtype=ct.int32)), neg)
-        dorow = ct.where(
-            valid,
-            ct.add(ct.mul(rows, ct.full((TILE_P, 1), H, dtype=ct.int32)), ct.full((TILE_P, 1), h, dtype=ct.int32)),
-            neg,
-        )
-        qh = ct.gather(q2d, (qrow, col_d), check_bounds=True, padding_value=0.0)  # (TILE_P, D) bf16
-        doh = ct.gather(do2d, (dorow, col_d), check_bounds=True, padding_value=0.0)
-        hcol = ct.full((TILE_P, 1), h, dtype=ct.int32)
-        lse_h = ct.gather(lse2d, (rows, hcol), check_bounds=True, padding_value=0.0)
-        dl_h = ct.gather(delta2d, (rows, hcol), check_bounds=True, padding_value=0.0)
-
-        qk = ct.mma(qh, kcol, ct.zeros((TILE_P, 1), dtype=ct.float32))
-        p = ct.exp2(ct.sub(ct.mul(qk, ct.full((TILE_P, 1), SCALE_LOG2E, dtype=ct.float32)), lse_h), flush_to_zero=True)
-        p = ct.where(valid, p, zero_p)
-        g = ct.mma(doh, kcol, ct.zeros((TILE_P, 1), dtype=ct.float32))
-        coef = ct.mul(ct.mul(p, ct.sub(g, dl_h)), ct.full((TILE_P, 1), SCALE, dtype=ct.float32))
-
-        acc = ct.mma(ct.transpose(ct.astype(p, ct.bfloat16)), doh, acc)
-        acc = ct.mma(ct.transpose(ct.astype(coef, ct.bfloat16)), qh, acc)
-
-    ct.store(partials, index=(m, 0), tile=acc, allow_tma=False)
-
-
-@ct.kernel
-def _csa_bwd_dkv_reduce(
-    partials,  # (s_pad / TILE_P, D) fp32
-    offsets,  # (NUM_ENTRIES,) int32 real inclusive group ends
-    offsets_padded,  # (NUM_ENTRIES,) int32 padded inclusive group ends
+def _csa_bwd_dkv_entry_sum(
+    staged,  # (B * S * TOPK, D) bf16 per-pair dkv contribution rows, pair order
+    perm,  # (n_pairs,) int32: entry-major sorted position -> flat pair index
+    offsets,  # (NUM_ENTRIES,) int32 real inclusive group ends (compact layout)
     d_comp,  # (NUM_ENTRIES, D) bf16 out
-    TILE_P: ConstInt,
-    D: ConstInt,
+    ROWS: ConstInt,  # staged rows folded per iteration
+    COLS: ConstInt,  # output column tile
 ):
-    """Fixed-order reduction of one entry's m-tile partials (single writer).
+    """Fixed-order segment sum of one entry's contribution rows (pass B).
 
-    Only ceil(count / TILE_P) tiles from the entry's padded base hold real
-    pairs (the rest of the padded group is holes that produced zero partials),
-    so the loop is bounded by the real count. Entries picked by no query get
-    an exactly-zero gradient.
+    One program per (entry, column tile) is the single writer of its output
+    slice; the entry's pairs occupy the contiguous sorted-position run
+    [offsets[e-1], offsets[e]) and are folded in ascending position order,
+    gathering each pair's staged row through ``perm`` — deterministic, no
+    atomics. Entries picked by no query have empty runs and get an
+    exactly-zero gradient.
     """
     e = ct.bid(0)
+    c = ct.bid(1)
     end = ct.sum(ct.load(offsets, index=(e,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
     if e == 0:
-        cnt = end
-        pbase = 0
+        start = 0
     else:
-        prev = ct.sum(ct.load(offsets, index=(e - 1,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
-        pbase = ct.sum(ct.load(offsets_padded, index=(e - 1,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
-        cnt = end - prev
+        start = ct.sum(ct.load(offsets, index=(e - 1,), shape=(1,), padding_mode=PAD_ZERO), axis=0).item()
 
-    t0 = pbase // TILE_P
-    ntiles = (cnt + TILE_P - 1) // TILE_P
-    acc = ct.zeros((1, D), dtype=ct.float32)
+    cols = ct.reshape(ct.add(ct.arange(COLS, dtype=ct.int32), ct.full((COLS,), c * COLS, dtype=ct.int32)), (1, COLS))
+    pos_base = ct.reshape(ct.arange(ROWS, dtype=ct.int32), (ROWS, 1))
+    end_t = ct.full((ROWS, 1), end, dtype=ct.int32)
+    neg = ct.full((ROWS, 1), -1, dtype=ct.int32)
+
+    acc = ct.zeros((1, COLS), dtype=ct.float32)
+    ntiles = (end - start + ROWS - 1) // ROWS
     for i in range(ntiles):
-        acc = ct.add(acc, ct.load(partials, index=(t0 + i, 0), shape=(1, D), padding_mode=PAD_ZERO))
-    ct.store(d_comp, index=(e, 0), tile=ct.astype(acc, d_comp.dtype), allow_tma=False)
+        pos = ct.add(pos_base, ct.full((ROWS, 1), start + i * ROWS, dtype=ct.int32))
+        pos = ct.where(ct.less(pos, end_t), pos, neg)  # tail positions gather zeros
+        rows = ct.astype(ct.gather(perm, (pos,), check_bounds=True, padding_value=-1), ct.int32)
+        tile = ct.astype(ct.gather(staged, (rows, cols), check_bounds=True, padding_value=0.0), ct.float32)
+        acc = ct.add(acc, ct.sum(tile, axis=0, keepdims=True))
+    ct.store(d_comp, index=(e, c), tile=ct.astype(acc, d_comp.dtype), allow_tma=False)
 
 
 def _csa_backward(
@@ -699,7 +687,25 @@ def _csa_backward(
     delta = torch.empty(B, S, H, device=device, dtype=torch.float32)
     ct.launch(stream, (S, B), _csa_bwd_delta, (o, grad_o, delta, H, D))
 
-    # dQ: one program per (query, batch), forward's exact loop structure.
+    # Gathered dkv, pass A prep: sort the (query, picked-entry) pairs
+    # entry-major. A stable sort by entry id yields BIT-IDENTICAL perm/offsets
+    # to moe.routing.build_routing's stable counting sort, and torch's radix
+    # argsort is deterministic — but build_routing at B * T_c bins runs its
+    # scatter at (tile_s=8..16, tile_e=1024+) and measured 6.3 ms at S=4096
+    # Flash vs ~0.3 ms here (design-doc risk #2 realized). The dq kernel
+    # stores each pair's fp32 [D] contribution row at its plain flat index;
+    # pass B gathers through ``perm``. Sentinel picks sort past the last
+    # group's end and are never read (their rows are only written — as exact
+    # zeros — when they share a 64-pick tile with valid picks; whole-sentinel
+    # tail tiles are skipped by dq's valid-count bound).
+    num_entries = B * T_c
+    b_off = (torch.arange(B, device=device, dtype=torch.int32) * T_c).view(B, 1, 1)
+    ids = torch.where(idx < 0, torch.full_like(idx, num_entries), idx + b_off)
+    perm = torch.argsort(ids.reshape(-1), stable=True).to(torch.int32)
+    offsets = torch.cumsum(torch.bincount(ids.reshape(-1), minlength=num_entries + 1)[:num_entries], 0).to(torch.int32)
+    staged = torch.empty(B * S * topk, D, device=device, dtype=torch.bfloat16)
+
+    # dQ (+ fused dkv pass A): one program per (query, batch).
     dq = torch.empty_like(q)
     block_g = min(block_g, topk)
     num_w_tiles = (window + block_w - 1) // block_w + 1
@@ -715,10 +721,12 @@ def _csa_backward(
             grad_o,
             lse,
             delta,
+            staged,
             dq,
             scale_log2e,
             float(scaling),
             T_c,
+            S,
             window,
             topk,
             H,
@@ -729,66 +737,33 @@ def _csa_backward(
         ),
     )
 
-    # Window dkv: banded, one key tile per program. The output buffer is
-    # allocated at a tile multiple so the one-shot stores never clip.
+    # Window dkv: banded, one (key tile, head chunk) per program; fp32
+    # head-chunk partials merged in fixed ascending order (torch.sum over a
+    # leading dim is run-to-run deterministic). The buffer is allocated at a
+    # tile multiple so the one-shot stores never clip.
     bk = block_w
     nqt = (bk + window - 1 + bk - 1) // bk
     s_bk = ((S + bk - 1) // bk) * bk
-    d_kv_buf = torch.empty(B, s_bk, D, device=device, dtype=kv3.dtype)
+    h_chunk = 8 if H % 8 == 0 else H
+    hc = H // h_chunk
+    d_kv_part = torch.empty(hc, B, s_bk, D, device=device, dtype=torch.float32)
     ct.launch(
         stream,
-        (s_bk // bk, B),
+        (s_bk // bk, B, hc),
         _csa_bwd_dkv_win,
-        (q, kv3, grad_o, lse, delta, d_kv_buf, scale_log2e, float(scaling), S, window, H, D, bk, nqt),
+        (q, kv3, grad_o, lse, delta, d_kv_part, scale_log2e, float(scaling), S, window, h_chunk, D, bk, nqt),
     )
-    d_kv3 = d_kv_buf[:, :S] if s_bk != S else d_kv_buf
+    d_kv3 = d_kv_part.sum(dim=0).to(kv3.dtype)[:, :S]
 
-    # Gathered dkv: counting-sort the (query, picked-entry) pairs entry-major
-    # (deterministic), then partial-per-m-tile + fixed-order per-entry reduce.
-    num_entries = B * T_c
-    # ncu (S=4096 Flash): the partial kernel is latency-bound at 6.25%
-    # occupancy — 226 KB static SMEM caps it at 1 CTA/SM (compute 7.3%, DRAM
-    # 10.8%). TILE_P = 32 halves the two gathered (TILE_P, D) staging tiles and
-    # measured 2.8x on the kernel (1862 -> 660 ms) with identical per-entry
-    # sums; an occupancy=2 hint measured neutral-negative (1948 ms).
-    tile_p = 32
-    b_off = (torch.arange(B, device=device, dtype=torch.int32) * T_c).view(B, 1, 1)
-    ids = torch.where(idx < 0, torch.full_like(idx, num_entries), idx + b_off)
-    plan = build_routing(ids.reshape(B * S, topk), num_entries, tile_m=tile_p)
-
-    n_mtiles = plan.s_pad // tile_p
-    partials = torch.empty(n_mtiles, D, device=device, dtype=torch.float32)
-    tile_e = next_power_of_2(num_entries)
-    ct.launch(
-        stream,
-        (n_mtiles,),
-        _csa_bwd_dkv_gather_partial,
-        (
-            q.reshape(B * H * S, D),
-            grad_o.reshape(B * S * H, D),
-            comp2d,
-            lse.reshape(B * S, H),
-            delta.reshape(B * S, H),
-            plan.row_src,
-            plan.offsets_padded_full,
-            partials,
-            scale_log2e,
-            float(scaling),
-            T_c,
-            S,
-            H,
-            D,
-            tile_p,
-            tile_e,
-            num_entries,
-        ),
-    )
+    # Gathered dkv, pass B: fixed-order per-entry segment sum of the staged
+    # contribution rows (single writer per output tile).
     d_comp2d = torch.empty(num_entries, D, device=device, dtype=comp3.dtype)
+    sum_cols = min(_DKV_SUM_COLS, D)
     ct.launch(
         stream,
-        (num_entries,),
-        _csa_bwd_dkv_reduce,
-        (partials, plan.offsets, plan.offsets_padded, d_comp2d, tile_p, D),
+        (num_entries, D // sum_cols),
+        _csa_bwd_dkv_entry_sum,
+        (staged, perm, offsets, d_comp2d, _DKV_SUM_ROWS, sum_cols),
     )
     d_comp3 = d_comp2d.view(B, T_c, D)
 
