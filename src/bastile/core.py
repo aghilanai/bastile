@@ -333,6 +333,31 @@ def _ensure_deepseek_v4_patches_registered() -> None:
                 models=["deepseek_v4"],
             )
 
+    # Fused compressed-sparse attention (ops/dsa_attention.py): swaps the eager
+    # materialized-logits attention core of compressed_sparse_attention layers
+    # for the csa_attention autograd op (window + gathered-topk + sink online
+    # softmax, deterministic backward). Sliding/HCA layers and unsupported
+    # calls (cache, dropout, padding masks, non-bf16, odd geometry) keep the
+    # upstream eager path via in-forward fallback.
+    if registry.get("csa_attention_deepseek_v4") is None:
+        try:
+            from .ops.dsa_attention import get_deepseek_v4_attention_patch_class
+
+            csa_attn_cls = get_deepseek_v4_attention_patch_class()
+        except ImportError:
+            logger.debug("transformers deepseek_v4 unavailable; skipping CSA attention patch")
+        else:
+            register_patch(
+                name="csa_attention_deepseek_v4",
+                description="Fused CuTile compressed-sparse attention for DeepseekV4 CSA layers",
+                target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+                target_attr="DeepseekV4Attention",
+                replacement=csa_attn_cls,
+                has_backward=True,
+                priority=10,
+                models=["deepseek_v4"],
+            )
+
     # RoPE deliberately NOT patched for deepseek_v4. V4's apply_rotary_pos_emb
     # is a single-tensor partial rotary: it rotates only the trailing
     # qk_rope_head_dim (64) of head_dim (512) channels, takes HALF-sized
@@ -620,6 +645,7 @@ def apply(
     rms_norm: bool = True,
     swiglu: bool = True,
     rope: bool = True,
+    csa_attention: bool = True,
     fused_linear_cross_entropy: bool = True,
     moe_experts: bool = True,
     model_type: str | None = None,
@@ -632,6 +658,8 @@ def apply(
         rms_norm: Whether to patch RMSNorm (default: True)
         swiglu: Whether to patch SwiGLU/MLP (default: True)
         rope: Whether to patch RoPE (default: True)
+        csa_attention: Whether to patch DeepseekV4 compressed-sparse attention
+            with the fused CuTile csa_attention op (default: True)
         fused_linear_cross_entropy: Whether to use fused linear + CE (default: True)
         moe_experts: Whether to route MoE expert dispatch through CuTile (default: True)
         model_type: Optional model type filter (e.g., 'qwen3')
@@ -655,6 +683,7 @@ def apply(
         "rms_norm": rms_norm,
         "swiglu": swiglu,
         "rope": rope,
+        "csa_attention": csa_attention,
     }
 
     applied = []

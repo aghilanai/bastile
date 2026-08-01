@@ -10,6 +10,12 @@ unpatched behavior is restored exactly.
 apply() includes the routed-experts fused path: the grouped_mm dispatcher
 routes DeepseekV4Experts through the CuTile kernels with its clamped-SwiGLU
 limit, so this test exercises the full patch set end to end.
+
+The csa_attention patch is exercised for real (asserted via the fast-path hit
+counter, exactly one hit per forward): the tiny geometry (S=128, H=4, D=64,
+T_c=32, topk 8, window 32, bf16) is inside the kernel-validated envelope of
+tests/ops/test_dsa_attention.py, so no shape fallback triggers. Layer 0
+(sliding_attention) gets the patched class too but falls back to eager.
 """
 
 import torch
@@ -142,10 +148,16 @@ def test_patched_matches_unpatched():
         "hyper_connection_deepseek_v4",
         "hyper_head_deepseek_v4",
         "hc_residual_combine_deepseek_v4",
+        "csa_attention_deepseek_v4",
         "fused_linear_cross_entropy_deepseek_v4",
     }
     missing = expected - set(applied)
     assert not missing, f"Patches not applied: {missing} (applied: {applied})"
+
+    from bastile.ops.dsa_attention import get_deepseek_v4_attention_patch_class
+
+    csa_attn_cls = get_deepseek_v4_attention_patch_class()
+    csa_attn_cls._csa_fast_path_hits = 0
 
     try:
         model = _build_model(config)
@@ -160,8 +172,16 @@ def test_patched_matches_unpatched():
         assert hc_cls == "CuTileDeepseekV4HyperConnection", f"hyper-connection not patched: {hc_cls}"
         head_cls = type(model.model.hc_head).__name__
         assert head_cls == "CuTileDeepseekV4HyperHead", f"hyper head not patched: {head_cls}"
+        # Both layers get the patched attention class; layer 1 is the CSA layer
+        # that must take the fused path, layer 0 (sliding) falls back to eager.
+        attn_cls = type(model.model.layers[1].self_attn).__name__
+        assert attn_cls == "CuTileDeepseekV4Attention", f"attention not patched: {attn_cls}"
 
         loss_patched, grads_patched, _ = _fwd_bwd(model, input_ids, labels)
+        assert csa_attn_cls._csa_fast_path_hits == 1, (
+            f"CSA fused fast path expected exactly 1 hit (one CSA layer, one forward), "
+            f"got {csa_attn_cls._csa_fast_path_hits}"
+        )
         del model
         torch.cuda.empty_cache()
     finally:
@@ -179,6 +199,7 @@ def test_patched_matches_unpatched():
     assert m.DeepseekV4HyperConnection.__name__ == "DeepseekV4HyperConnection", "HyperConnection class not restored"
     assert m.DeepseekV4HyperHead.__name__ == "DeepseekV4HyperHead", "HyperHead class not restored"
     assert m.DeepseekV4DecoderLayer.__name__ == "DeepseekV4DecoderLayer", "DecoderLayer class not restored"
+    assert m.DeepseekV4Attention.__name__ == "DeepseekV4Attention", "Attention class not restored"
     assert "core" not in m.DeepseekV4ForCausalLM.forward.__module__, "LCE forward not restored"
 
     # ... and a fresh model must reproduce the unpatched run bit-exactly.

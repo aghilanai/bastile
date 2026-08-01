@@ -850,3 +850,194 @@ def csa_attention(
     model's structurally-detached indexer).
     """
     return _CSAAttentionFunction.apply(q, kv, compressed_kv, topk_idx, sinks, scaling, window, block_w, block_g)
+
+
+# =============================================================================
+# Stage 3: HF integration — DeepseekV4Attention patch class
+# =============================================================================
+#
+# ``get_deepseek_v4_attention_patch_class`` builds (lazily, so importing
+# bastile.ops does not pull in transformers) a drop-in subclass of
+# ``DeepseekV4Attention`` that routes ``compressed_sparse_attention`` layers
+# through the ``csa_attention`` autograd op at the patch boundary documented
+# in the module header:
+#
+#   * the CSA compressor path is re-expressed to return ``top_k_indices`` +
+#     ``compressed_kv`` instead of scatter-building the dense ``block_bias``
+#     (``_csa_compress_with_indices`` mirrors the upstream no-cache branch of
+#     ``DeepseekV4CSACompressor.forward`` on the stock compressor module — no
+#     extra parameters, so init RNG parity with unpatched models holds);
+#   * the indexer runs under ``torch.no_grad()``: it is structurally detached
+#     (only its integer topk indices are consumed, block_bias was a scatter of
+#     constants, and there is no auxiliary indexer loss — design doc §1.4), so
+#     this is numerically identical and frees the [S, H_idx, T_c] fp32 score
+#     activations that eager keeps alive for a backward that never reaches them;
+#   * the eager ``attention_interface(...)`` call is replaced by
+#     ``csa_attention(q, kv, compressed_kv, top_k_indices, sinks)`` whose
+#     output is layout-identical to eager's ``attn_output`` ([B, S, H, D], pre
+#     conjugate out-RoPE / o-proj) — the rest of the forward is upstream's;
+#   * sliding_attention / heavily_compressed_attention layers, and any call
+#     the kernel does not cover (cache present, non-bf16/non-CUDA, dropout
+#     active in training, padding masks, output_attentions, S < compress_rate,
+#     unsupported head geometry), fall back to the upstream eager forward.
+#
+# The model-level sliding-window causal mask is still built (HCA and sliding
+# layers consume it); the fast path merely ignores it after checking it cannot
+# carry padding (mask semantics are index arithmetic inside the kernel).
+
+_deepseek_v4_attention_patch_class = None
+
+
+def get_deepseek_v4_attention_patch_class():
+    """CuTileDeepseekV4Attention — subclass of the upstream module (so
+    ``_init_weights`` isinstance dispatch and state dicts keep working) whose
+    forward runs the fused ``csa_attention`` op for CSA layers and falls back
+    to the upstream eager path everywhere else."""
+    global _deepseek_v4_attention_patch_class
+    if _deepseek_v4_attention_patch_class is not None:
+        return _deepseek_v4_attention_patch_class
+
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+        DeepseekV4Attention,
+        apply_rotary_pos_emb,
+    )
+
+    def _csa_mask_is_padding_free(attention_mask, seq_len: int) -> bool:
+        """True when the additive mask cannot carry padding.
+
+        The (t, t) diagonal of a sliding-window causal mask is always visible,
+        while HF's mask builders write ``-inf`` into a padded token's column at
+        EVERY row, diagonal included — so a fully-zero diagonal implies the
+        mask is the plain sliding-window causal mask the kernel reproduces by
+        index arithmetic. The verdict is cached on the tensor because the model
+        shares one mask object across all layers of a step.
+        """
+        if attention_mask is None:
+            return True
+        if not isinstance(attention_mask, Tensor) or attention_mask.dtype == torch.bool:
+            return False  # additive float masks only
+        if attention_mask.shape[-2] != seq_len or attention_mask.shape[-1] < seq_len:
+            return False
+        cached = getattr(attention_mask, "_bastile_csa_padding_free", None)
+        if cached is None:
+            diag = torch.arange(seq_len, device=attention_mask.device)
+            cached = bool((attention_mask[..., diag, diag] == 0).all())
+            attention_mask._bastile_csa_padding_free = cached
+        return cached
+
+    def _csa_compress_with_indices(compressor, hidden_states, q_residual, position_ids, layer_idx):
+        """No-cache training-path replica of ``DeepseekV4CSACompressor.forward``
+        that returns ``(compressed_kv, top_k_indices)`` instead of scatter-
+        building the dense ``block_bias``, with the indexer under no_grad."""
+        batch, seq_len, _ = hidden_states.shape
+        ratio = compressor.compress_rate
+        head_dim = compressor.head_dim
+        kv = compressor.kv_proj(hidden_states)
+        gate = compressor.gate_proj(hidden_states)
+        usable = (seq_len // ratio) * ratio  # first_window_position == 0 (no cache)
+        n_windows = usable // ratio
+        chunk_kv = kv[:, :usable].view(batch, n_windows, ratio, -1)
+        chunk_gate = gate[:, :usable].view(batch, n_windows, ratio, -1) + compressor.position_bias
+
+        # Two-series Ca/Cb overlap layout, exactly as upstream: window 0's Ca
+        # half stays zero-kv / -inf-gate (softmax weight 0) without a cache.
+        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, head_dim))
+        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, head_dim), float("-inf"))
+        new_kv[:, :, ratio:] = chunk_kv[..., head_dim:]
+        new_gate[:, :, ratio:] = chunk_gate[..., head_dim:]
+        if n_windows > 1:
+            new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, :head_dim]
+            new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, :head_dim]
+
+        compressed = compressor.kv_norm(
+            (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
+        )
+        positions = torch.arange(n_windows, device=compressed.device) * ratio
+        positions = positions.unsqueeze(0).expand(batch, -1)
+        cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=compressor.rope_layer_type)
+        compressed = apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+        compressed_kv = compressed.unsqueeze(1)  # [B, 1, T_c, D]
+
+        # Structurally detached (integer picks only, no aux loss): no_grad
+        # frees the indexer's [S, H_idx, T_c] fp32 scoring activations.
+        with torch.no_grad():
+            top_k_indices = compressor.indexer(hidden_states, q_residual, position_ids, None, layer_idx)
+        return compressed_kv, top_k_indices
+
+    class CuTileDeepseekV4Attention(DeepseekV4Attention):
+        """DeepseekV4Attention with the CSA eager core swapped for csa_attention."""
+
+        _csa_fast_path_hits = 0  # incremented per fused call; tests read/reset it
+
+        def _csa_fast_path_ok(self, hidden_states, attention_mask, past_key_values, kwargs) -> bool:
+            if self.layer_type != "compressed_sparse_attention" or self.compressor is None:
+                return False  # HCA / sliding layers stay eager (kernel A is future work)
+            if past_key_values is not None or kwargs.get("output_attentions"):
+                return False
+            if not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16:
+                return False
+            if self.training and self.attention_dropout:
+                return False  # kernel implements dropout == 0 only
+            seq_len = hidden_states.shape[1]
+            if seq_len < self.compressor.compress_rate:
+                return False  # no compressed entries yet
+            d, h = self.head_dim, self.num_heads
+            if d & (d - 1) or not (64 <= d <= 512) or h & (h - 1) or not (1 <= h <= 128):
+                return False  # kernel-validated tile geometry only
+            return _csa_mask_is_padding_free(attention_mask, seq_len)
+
+        def forward(
+            self,
+            hidden_states,
+            position_embeddings,
+            position_ids,
+            attention_mask,
+            past_key_values=None,
+            **kwargs,
+        ):
+            if not self._csa_fast_path_ok(hidden_states, attention_mask, past_key_values, kwargs):
+                return super().forward(
+                    hidden_states,
+                    position_embeddings,
+                    position_ids,
+                    attention_mask,
+                    past_key_values=past_key_values,
+                    **kwargs,
+                )
+            CuTileDeepseekV4Attention._csa_fast_path_hits += 1
+
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, self.head_dim)
+            cos, sin = position_embeddings[self.rope_layer_type]
+
+            q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
+            q = self.q_b_proj(q_residual).view(*hidden_shape).transpose(1, 2)
+            q = self.q_b_norm(q)
+            q = apply_rotary_pos_emb(q, cos, sin)
+
+            kv = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
+            kv = apply_rotary_pos_emb(kv, cos, sin)
+
+            compressed_kv, top_k_indices = _csa_compress_with_indices(
+                self.compressor, hidden_states, q_residual, position_ids, self.layer_idx
+            )
+
+            # Fused window + gathered-topk + sink attention; output is layout-
+            # identical to eager's attn_output ([B, S, H, D], pre out-RoPE).
+            attn_output = csa_attention(
+                q,
+                kv,
+                compressed_kv,
+                top_k_indices,
+                self.sinks,
+                scaling=self.scaling,
+                window=self.sliding_window,
+            )
+
+            attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+            grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
+            grouped = self.o_a_proj(grouped).flatten(2)
+            return self.o_b_proj(grouped), None
+
+    _deepseek_v4_attention_patch_class = CuTileDeepseekV4Attention
+    return _deepseek_v4_attention_patch_class
