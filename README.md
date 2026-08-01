@@ -44,6 +44,40 @@ Qwen3.5-9B (32 layers, 4096 hidden, 16 heads) — single B200, batch_size=1, bf1
 
 ![Qwen3.5 Latency](assets/bench_qwen3_5_9b_latency.png)
 
+## North-Mini-Code-1.0 (cohere2_moe)
+
+Full CuTile kernel support for [CohereLabs/North-Mini-Code-1.0](https://huggingface.co/CohereLabs/North-Mini-Code-1.0):
+fused MoE expert kernels (gather-GEMM forward + full backward over a deterministic
+tile-aligned counting-sort routing layout), interleaved RoPE, RMSNorm, SwiGLU,
+and fused linear cross-entropy for the 262k vocabulary. All reductions are
+fixed-order: outputs and every gradient are bit-reproducible run to run.
+
+North-Mini geometry, 8 layers (1 dense + 7 MoE of 128 experts top-8) — single GB200,
+batch_size=1, bf16, fused AdamW:
+
+| seq_len | PyTorch (grouped_mm) | Bastile | Throughput | Peak memory |
+|---|---|---|---|---|
+| 2048 | 20,533 tok/s | 23,715 tok/s | **+15.5%** | −1.0 GB |
+| 8192 | 39,428 tok/s | 48,428 tok/s | **+22.8%** | **−17.6 GB** |
+| 16384 | 37,572 tok/s | 47,124 tok/s | **+25.4%** | **−55.1 GB** |
+| 32768 | **OOM (189 GB)** | 33,084 tok/s | **trains** | fits |
+
+MoE expert block alone (device time vs upstream `grouped_mm` path): 1.88x forward /
+1.71x forward+backward at 8192 tokens, 2.02x / 1.85x at 16384 — the permutation
+scaffolding around the expert GEMMs drops from ~75% of block time to ~25%.
+
+### North-Mini Throughput (tokens/sec)
+
+![North-Mini Throughput](assets/bench_north_mini_8l_throughput.png)
+
+### North-Mini Peak GPU Memory (GB)
+
+![North-Mini Memory](assets/bench_north_mini_8l_memory.png)
+
+### North-Mini Latency (ms/iter)
+
+![North-Mini Latency](assets/bench_north_mini_8l_latency.png)
+
 ## Installation
 
 ```bash
@@ -74,6 +108,24 @@ model = Qwen3ForCausalLM.from_pretrained("Qwen/Qwen3-8B")
 model.train()
 
 # Train as usual — Bastile automatically uses optimized kernels
+```
+
+North-Mini-Code / cohere2_moe works the same way — `bastile.apply()` routes the
+default `grouped_mm` experts dispatch through the fused CuTile path for
+compatible modules (and registers `experts_implementation="bastile"` for
+explicit opt-in):
+
+```python
+import bastile
+
+bastile.apply(model_type="cohere2_moe")
+
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "CohereLabs/North-Mini-Code-1.0", dtype="bfloat16", device_map="cuda"
+)
+model.train()
 ```
 
 Selective patching:

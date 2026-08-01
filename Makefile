@@ -52,3 +52,8 @@ lint:
 fmt:
 	uv run ruff format src tests
 	uv run ruff check --fix src tests
+
+# Long-sequence capability sweep: North-Mini (cohere2_moe), batch 1, 8 layers.
+# Phases: PyTorch / Bastile / Bastile+MoE-recompute / +HF grad checkpointing.
+bench-north-longseq:
+	CUDA_VISIBLE_DEVICES=0 uv run python3 -u -m tests.benchmarks.e2e.north_mini_longseq --layers 8

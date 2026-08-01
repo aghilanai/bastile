@@ -192,6 +192,56 @@ def test_deterministic():
     print("  forward output and all grads bit-identical over 6 runs")
 
 
+def test_recompute_bit_identical():
+    """Recompute mode must produce BIT-IDENTICAL grads to the saving mode.
+
+    Every forward kernel is deterministic and the autotune choice is cached,
+    so re-running F1 -> SW -> F2 in backward rebuilds the exact same buffers:
+    torch.equal must hold for the output and all four gradients.
+    """
+    from bastile.ops.moe import moe_experts, set_recompute_policy
+
+    for num_tokens, sentinel_frac in ((100, 0.0), (2048, 0.05), (8192, 0.0)):
+        experts = _build_experts(seed=11)
+        torch.manual_seed(12)
+        hidden = torch.randn(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        index, weights = _make_routing(num_tokens, seed=12, sentinel_frac=sentinel_frac)
+        grad_out = torch.randn(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+        runs = {}
+        for mode in (False, True):
+            runs[mode] = _run(
+                lambda h, w, m=mode: moe_experts(
+                    h, index, w, experts.gate_up_proj, experts.down_proj, NUM_EXPERTS, recompute=m
+                ),
+                hidden,
+                weights,
+                experts,
+                grad_out,
+            )
+        for name, a, b in zip(_NAMES, runs[False], runs[True]):
+            assert torch.equal(a, b), f"T={num_tokens}: {name} differs between recompute modes"
+        print(f"  T={num_tokens}: fwd + all 4 grads bit-identical across recompute modes")
+
+    # The module policy must drive the default (recompute=None) path too.
+    experts = _build_experts(seed=11)
+    torch.manual_seed(12)
+    hidden = torch.randn(512, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    index, weights = _make_routing(512, seed=13)
+    grad_out = torch.randn(512, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    fn = lambda h, w: moe_experts(h, index, w, experts.gate_up_proj, experts.down_proj, NUM_EXPERTS)  # noqa: E731
+    set_recompute_policy(False)
+    base = _run(fn, hidden, weights, experts, grad_out)
+    try:
+        set_recompute_policy(True)
+        forced = _run(fn, hidden, weights, experts, grad_out)
+    finally:
+        set_recompute_policy("auto")
+    for name, a, b in zip(_NAMES, base, forced):
+        assert torch.equal(a, b), f"policy path: {name} differs between recompute modes"
+    print("  module-level policy (set_recompute_policy) drives the default path, still bit-identical")
+
+
 def run_all():
     print("=" * 60)
     print("MoE Experts Tests")
@@ -200,6 +250,7 @@ def run_all():
     test_expert_parallel_sentinels()
     test_empty_experts()
     test_deterministic()
+    test_recompute_bit_identical()
     print("All MoE experts tests passed\n")
 
 

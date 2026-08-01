@@ -123,11 +123,68 @@ def test_patched_matches_unpatched():
     print("✓ cohere2_moe patched fwd+bwd matches unpatched, reset restores baseline")
 
 
+def test_gradient_checkpointing_composes():
+    """HF gradient checkpointing must compose with the full bastile patch set.
+
+    Uses an 8-layer North-Mini model with MoE recompute FORCED on, so the HF
+    layer-level recompute nests around the MoE experts' own activation
+    recompute: forward under no_grad, checkpoint replay in backward, then the
+    experts backward re-runs its forward GEMMs again. Loss must be finite and
+    gradients must flow to embeddings, expert weights, and lm_head.
+    """
+    import bastile
+    from tests.benchmarks.e2e.north_mini_profile import make_north_mini_config
+
+    config = make_north_mini_config(8)
+    config.vocab_size = VOCAB
+    config._attn_implementation = "sdpa"
+
+    bastile.apply(model_type="cohere2_moe", moe_recompute=True)
+    try:
+        from transformers.models.cohere2_moe.modeling_cohere2_moe import Cohere2MoeForCausalLM
+
+        torch.manual_seed(SEED)
+        with torch.device("cuda"):
+            model = Cohere2MoeForCausalLM(config)
+        model = model.to(torch.bfloat16)
+        model.train()
+        model.gradient_checkpointing_enable()
+        assert model.model.gradient_checkpointing, "gradient checkpointing did not enable"
+
+        torch.manual_seed(SEED + 1)
+        input_ids = torch.randint(0, config.vocab_size, (1, 1024), device="cuda")
+        loss, grads = _fwd_bwd(model, input_ids, input_ids.clone())
+
+        assert torch.isfinite(loss), f"loss not finite under grad ckpt: {loss.item()}"
+        for name in (
+            "model.embed_tokens.weight",
+            "model.layers.4.mlp.experts.gate_up_proj",
+            "model.layers.4.mlp.experts.down_proj",
+            "lm_head.weight",
+        ):
+            g = grads.get(name)
+            assert g is not None, f"no grad flowed to {name} under grad ckpt"
+            assert torch.isfinite(g).all(), f"non-finite grad for {name} under grad ckpt"
+            assert g.abs().sum() > 0, f"all-zero grad for {name} under grad ckpt"
+        print(
+            f"  8L patched model + gradient_checkpointing_enable() + moe_recompute=True: "
+            f"loss={loss.item():.4f}, grads finite and nonzero ({len(grads)} params)"
+        )
+
+        del model, grads
+        torch.cuda.empty_cache()
+    finally:
+        bastile.reset()
+
+    print("✓ HF gradient checkpointing composes with bastile patches (incl. MoE recompute)")
+
+
 def run_all():
     print("=" * 60)
     print("Cohere2Moe Patch Smoke Test")
     print("=" * 60)
     test_patched_matches_unpatched()
+    test_gradient_checkpointing_composes()
     print("✓ All cohere2_moe patch tests passed\n")
 
 
