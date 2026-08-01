@@ -206,6 +206,164 @@ def _ensure_cohere2_moe_patches_registered() -> None:
     # MoE experts patch registered in ops/moe (see experts.py)
 
 
+def _ensure_deepseek_v4_patches_registered() -> None:
+    """Register deepseek_v4 (DeepSeek-V4-Flash) patches for the CuTile kernels."""
+    registry = get_registry()
+
+    if registry.get("rms_norm_deepseek_v4") is None:
+        from .ops.rms_norm import rms_norm
+
+        class CuTileDeepseekV4RMSNorm(nn.Module):
+            """DeepseekV4 RMSNorm wrapper backed by the CuTile kernel.
+
+            DeepseekV4RMSNorm scales by weight AFTER downcasting the normed
+            activations to the input dtype (``weight * hidden.to(input_dtype)``,
+            T5/Cohere order), hence ``downcast_before_scale=True`` for bit-exact
+            bf16 parity.
+            """
+
+            def __init__(self, hidden_size, eps: float = 1e-6):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(hidden_size))
+                self.variance_epsilon = eps
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return rms_norm(x, self.weight, self.variance_epsilon, downcast_before_scale=True)
+
+            def extra_repr(self) -> str:
+                return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
+
+        register_patch(
+            name="rms_norm_deepseek_v4",
+            description="CuTile RMSNorm for DeepseekV4 (weight applied after downcast)",
+            target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+            target_attr="DeepseekV4RMSNorm",
+            replacement=CuTileDeepseekV4RMSNorm,
+            has_backward=True,
+            priority=10,
+            models=["deepseek_v4"],
+        )
+
+    if registry.get("swiglu_deepseek_v4") is None:
+        from .ops.swiglu import CuTileClampedSwiGLUMLP
+
+        # DeepseekV4MLP is the shared expert on EVERY layer and runs dense
+        # per-token, so this clamped SwiGLU carries real traffic (unlike the
+        # cohere2_moe dense-layer patch).
+        register_patch(
+            name="swiglu_deepseek_v4",
+            description="CuTile clamped SwiGLU MLP for DeepseekV4 shared experts (swiglu_limit clamp)",
+            target_module="transformers.models.deepseek_v4.modeling_deepseek_v4",
+            target_attr="DeepseekV4MLP",
+            replacement=CuTileClampedSwiGLUMLP,
+            has_backward=True,
+            priority=10,
+            models=["deepseek_v4"],
+        )
+
+    # RoPE deliberately NOT patched for deepseek_v4. V4's apply_rotary_pos_emb
+    # is a single-tensor partial rotary: it rotates only the trailing
+    # qk_rope_head_dim (64) of head_dim (512) channels, takes HALF-sized
+    # cos/sin (one entry per interleaved pair, expanded via
+    # repeat_interleave(2)), and is also invoked for the inverse rotation of
+    # the attention output and inside the CSA/HCA compressors/indexer. The
+    # existing CuTile kernels (ops/rope.py split-half, ops/rope_interleaved.py
+    # q/k-pair full-dim with pairwise-duplicated cos/sin) match neither the
+    # signature nor the layout, so this needs a new kernel — and with only
+    # 12.5% of head channels rotated the eager cost is dominated by the
+    # torch.cat nope/rope reassembly, a small slice of end-to-end time. Not
+    # worth a bespoke kernel now.
+
+    # MoE experts patch: DeepseekV4Experts overrides _apply_gate (clamped
+    # SwiGLU), which the current _moe_experts_module_compatible() gate rejects
+    # by design; the fused experts path is extended separately in ops/moe.
+
+
+def _bastile_lce_forward_deepseek_v4(
+    self,
+    input_ids=None,
+    attention_mask=None,
+    position_ids=None,
+    past_key_values=None,
+    inputs_embeds=None,
+    labels=None,
+    use_cache=None,
+    output_router_logits=None,
+    logits_to_keep=0,
+    **kwargs,
+):
+    """DeepseekV4ForCausalLM.forward with fused linear cross-entropy.
+
+    Mirrors the upstream forward exactly (MoeCausalLMOutputWithPast with
+    aux_loss/router_logits); the fused kernel only replaces the main CE in
+    training — the aux load-balancing loss is computed identically and added
+    with the same coefficient when output_router_logits is requested.
+    """
+    from .ops.fused_linear_cross_entropy import fused_linear_cross_entropy
+
+    output_router_logits = (
+        output_router_logits if output_router_logits is not None else self.config.output_router_logits
+    )
+
+    outputs = self.model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        past_key_values=past_key_values,
+        inputs_embeds=inputs_embeds,
+        use_cache=use_cache,
+        output_router_logits=output_router_logits,
+        **kwargs,
+    )
+
+    hidden_states = outputs.last_hidden_state
+    logits = None
+    loss = None
+
+    if self.training and labels is not None:
+        # No logit scale in V4: logits = lm_head(hidden). Shift here (the
+        # upstream loss_function shifts internally; the fused kernel does not).
+        shift_hidden = hidden_states[..., :-1, :].contiguous()
+        shift_labels = labels[..., 1:].contiguous()
+        loss = fused_linear_cross_entropy(
+            shift_hidden,
+            self.lm_head.weight,
+            shift_labels,
+            bias=getattr(self.lm_head, "bias", None),
+            ignore_index=-100,
+        )
+    else:
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        if labels is not None:
+            loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
+
+    aux_loss = None
+    if output_router_logits:
+        from transformers.models.deepseek_v4.modeling_deepseek_v4 import load_balancing_loss_func
+
+        aux_loss = load_balancing_loss_func(
+            outputs.router_logits,
+            self.num_experts,
+            self.num_experts_per_tok,
+            attention_mask,
+        )
+        if labels is not None:
+            loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+
+    from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+
+    return MoeCausalLMOutputWithPast(
+        loss=loss,
+        aux_loss=aux_loss,
+        logits=logits,
+        past_key_values=outputs.past_key_values,
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        router_logits=outputs.router_logits,
+    )
+
+
 def _bastile_lce_forward_cohere2_moe(
     self,
     input_ids=None,
@@ -423,6 +581,7 @@ def apply(
 
     _ensure_qwen3_5_compat_patches_registered()
     _ensure_cohere2_moe_patches_registered()
+    _ensure_deepseek_v4_patches_registered()
 
     registry = get_registry()
 
@@ -476,6 +635,12 @@ def apply(
                 "transformers.models.cohere2_moe.modeling_cohere2_moe",
                 "Cohere2MoeForCausalLM",
                 _bastile_lce_forward_cohere2_moe,
+            ),
+            (
+                "deepseek_v4",
+                "transformers.models.deepseek_v4.modeling_deepseek_v4",
+                "DeepseekV4ForCausalLM",
+                _bastile_lce_forward_deepseek_v4,
             ),
         ]
 

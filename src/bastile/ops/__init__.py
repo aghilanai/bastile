@@ -7,6 +7,8 @@ Supported models:
 - Gemma4: RMSNorm (CuTile)
 - Cohere2Moe: RMSNorm (CuTile), interleaved RoPE (CuTile),
               Fused Linear Cross-Entropy (CuTile)
+- DeepseekV4: RMSNorm (CuTile), clamped SwiGLU shared-expert MLP (CuTile),
+              Fused Linear Cross-Entropy (CuTile)
 
 This module automatically registers all available patches when imported.
 """
