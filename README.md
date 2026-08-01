@@ -62,6 +62,22 @@ batch_size=1, bf16, fused AdamW:
 | 16384 | 37,572 tok/s | 47,124 tok/s | **+25.4%** | **−55.1 GB** |
 | 32768 | **OOM (189 GB)** | 33,084 tok/s | **trains** | fits |
 
+### Long-sequence training (batch size 1)
+
+Bastile's fused LCE plus the deterministic MoE recompute mode
+(`bastile.apply(moe_recompute="auto")` — backward re-runs the fused expert
+kernels instead of saving 2.3 GB/layer of activations, with bit-identical
+gradients) extends the maximum trainable sequence length on one 189 GB GB200
+by **8x**, tokens/sec / peak GB:
+
+| seq_len | PyTorch | Bastile | +recompute | +recompute+grad-ckpt |
+|---|---|---|---|---|
+| 16384 | 39,865 / 100.1 | 50,853 / 53.0 | 49,092 / 45.6 | 39,083 / 44.9 |
+| 32768 | OOM | 34,000 / 76.7 | 33,269 / 63.1 | 25,460 / 51.2 |
+| 65536 | OOM | 19,616 / 143.5 | 19,354 / 117.2 | 14,492 / 68.4 |
+| 131072 | OOM | OOM | OOM | 7,712 / 120.7 |
+| **max seq** | **16,384** | **65,536** | **65,536** | **131,072** |
+
 MoE expert block alone (device time vs upstream `grouped_mm` path): 1.88x forward /
 1.71x forward+backward at 8192 tokens, 2.02x / 1.85x at 16384 — the permutation
 scaffolding around the expert GEMMs drops from ~75% of block time to ~25%.
