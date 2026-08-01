@@ -25,6 +25,21 @@ without widening the histogram to an extra bin.
 
 Positions at or beyond ``offsets[-1]`` in ``perm`` / ``row_src`` are left
 undefined, exactly as upstream leaves the sentinel tail of its own buffers.
+
+Tile-aligned padded layout (``tile_m`` is not None)
+---------------------------------------------------
+The fused expert GEMM kernels want every expert group to start on a tile
+boundary so that a single (m-tile) block never straddles two experts. Passing
+``tile_m`` rounds each group's base offset up to a multiple of ``tile_m``:
+group ``e`` occupies ``[padded_base_e, padded_base_e + count_e)`` and the rows
+up to the next padded base are *holes*. ``perm`` / ``row_src`` are prefilled
+with ``-1`` so holes (and the never-written slots of EP sentinels) are
+naturally marked and gather back exact zeros in the consumers.
+
+``offsets_padded`` holds the padded *inclusive* end of every group; the last
+group's end is extended to the full allocation ``s_pad`` so that
+``F.grouped_mm`` sees the whole buffer — the trailing ghost rows are all-zero
+and contribute nothing to any weight gradient.
 """
 
 from dataclasses import dataclass
@@ -100,6 +115,57 @@ def _scan_kernel(counts, block_base, offsets, NBLOCKS: ConstInt, TILE_B: ConstIn
 
 
 @ct.kernel
+def _scan_padded_kernel(
+    counts,
+    block_base,
+    offsets,
+    offsets_padded,
+    NBLOCKS: ConstInt,
+    TILE_B: ConstInt,
+    TILE_E: ConstInt,
+    PAD_M: ConstInt,
+    S_PAD_UB: ConstInt,
+    NUM_EXPERTS: ConstInt,
+):
+    """Padded variant of ``_scan_kernel``: group bases are rounded up to PAD_M.
+
+    Emits BOTH the real inclusive offsets (same as the unpadded scan) and the
+    padded inclusive offsets. Bins at or past ``NUM_EXPERTS - 1`` get a padded
+    end of exactly ``S_PAD_UB``: the last real group absorbs the ghost tail of
+    the allocation (its extra rows are all-zero holes), and the phantom bins of
+    the power-of-2 histogram can never win the consumers' expert lookup
+    ``e = sum(offsets_padded <= tile_base)`` because every tile base is
+    strictly below ``S_PAD_UB``.
+    """
+    nrow_tiles = ct.cdiv(NBLOCKS, TILE_B)
+
+    total = ct.zeros((1, TILE_E), dtype=ct.float32)
+    for i in range(nrow_tiles):
+        c = ct.astype(ct.load(counts, index=(i, 0), shape=(TILE_B, TILE_E), padding_mode=PAD_ZERO), ct.float32)
+        total = ct.add(total, ct.sum(c, axis=0, keepdims=True))
+
+    bin_incl = ct.cumsum(total, axis=1)
+    ct.store(offsets, index=(0,), tile=ct.astype(ct.reshape(bin_incl, (TILE_E,)), ct.int32), allow_tma=False)
+
+    # PAD_M is a power of two, so the fp32 division below is exact and the
+    # ceil-to-multiple is bit-correct for any count reachable here (< 2^24).
+    pad_size = ct.mul(ct.ceil(ct.truediv(total, float(PAD_M))), float(PAD_M))
+    pad_incl = ct.cumsum(pad_size, axis=1)
+    running = ct.sub(pad_incl, pad_size)  # padded exclusive prefix over bins
+
+    cols = ct.reshape(ct.arange(TILE_E, dtype=ct.int32), (1, TILE_E))
+    last = ct.full((1, TILE_E), NUM_EXPERTS - 1, dtype=ct.int32)
+    opad = ct.where(ct.greater_equal(cols, last), ct.full((1, TILE_E), float(S_PAD_UB), dtype=ct.float32), pad_incl)
+    ct.store(offsets_padded, index=(0,), tile=ct.astype(ct.reshape(opad, (TILE_E,)), ct.int32), allow_tma=False)
+
+    for i in range(nrow_tiles):
+        c = ct.astype(ct.load(counts, index=(i, 0), shape=(TILE_B, TILE_E), padding_mode=PAD_ZERO), ct.float32)
+        block_excl = ct.sub(ct.cumsum(c, axis=0), c)
+        ct.store(block_base, index=(i, 0), tile=ct.astype(ct.add(block_excl, running), ct.int32), allow_tma=False)
+        running = ct.add(running, ct.sum(c, axis=0, keepdims=True))
+
+
+@ct.kernel
 def _scatter_kernel(
     ids,
     block_base,
@@ -164,13 +230,21 @@ def _scatter_kernel(
 class RoutingPlan:
     """Everything the expert GEMMs need to walk the token/expert pairs in group order."""
 
-    offsets: Tensor  # (num_experts,) int32, inclusive cumulative row counts
+    offsets: Tensor  # (num_experts,) int32, inclusive cumulative row counts (real, unpadded)
     perm: Tensor  # (S,) int32, sorted position -> original flat (token*top_k + slot)
     inv_perm: Tensor  # (S,) int32, original flat -> sorted position
     row_src: Tensor  # (S,) int32, sorted position -> token index
     num_tokens: int
     top_k: int
     num_experts: int
+    # Tile-aligned padded layout (only when build_routing(..., tile_m=...) is used).
+    # perm/row_src are then (s_pad,) with -1 at padding holes, and offsets_padded
+    # is the (num_experts,) padded inclusive group end (last entry == s_pad).
+    # offsets_padded_full keeps the power-of-2-sized buffer the kernels load whole.
+    offsets_padded: Tensor | None = None
+    offsets_padded_full: Tensor | None = None
+    tile_m: int | None = None
+    s_pad: int = 0
 
 
 _cfg_cache: dict = {}
@@ -183,13 +257,17 @@ def _blocks_for(s: int, tile_s: int) -> int:
     return max(1, min(get_sm_count(), (s + tile_s - 1) // tile_s))
 
 
-def build_routing(top_k_index: Tensor, num_experts: int) -> RoutingPlan:
+def build_routing(top_k_index: Tensor, num_experts: int, tile_m: int | None = None) -> RoutingPlan:
     """Counting sort of ``top_k_index`` into expert-major order.
 
     Args:
         top_k_index: (num_tokens, top_k) integer expert ids. Values >= num_experts
             are treated as expert-parallel sentinels and sorted past the last group.
         num_experts: number of local experts.
+        tile_m: if given (power of two), produce the tile-aligned padded layout:
+            every expert group's base offset is a multiple of ``tile_m`` and
+            ``perm`` / ``row_src`` are allocated at ``s_pad`` rows, prefilled
+            with -1 so holes are marked. ``None`` keeps the compact layout.
     """
     num_tokens, top_k = top_k_index.shape
     s = num_tokens * top_k
@@ -205,14 +283,45 @@ def build_routing(top_k_index: Tensor, num_experts: int) -> RoutingPlan:
 
     counts = torch.zeros((nblocks, tile_e), device=device, dtype=torch.int32)
     block_base = torch.empty((nblocks, tile_e), device=device, dtype=torch.int32)
-    offsets_pad = torch.empty(tile_e, device=device, dtype=torch.int32)
-    perm = torch.empty(s, device=device, dtype=torch.int32)
-    inv_perm = torch.empty(s, device=device, dtype=torch.int32)
-    row_src = torch.empty(s, device=device, dtype=torch.int32)
-
+    offsets_buf = torch.empty(tile_e, device=device, dtype=torch.int32)
     stream = torch.cuda.current_stream()
     ct.launch(stream, (nblocks,), _count_kernel, (ids, counts, s, num_experts, tile_s, tile_e))
-    ct.launch(stream, (1,), _scan_kernel, (counts, block_base, offsets_pad, nblocks, _SCAN_TILE_B, tile_e))
+
+    if tile_m is None:
+        s_pad = s
+        offsets_padded_buf = None
+        perm = torch.empty(s, device=device, dtype=torch.int32)
+        row_src = torch.empty(s, device=device, dtype=torch.int32)
+        inv_perm = torch.empty(s, device=device, dtype=torch.int32)
+        ct.launch(stream, (1,), _scan_kernel, (counts, block_base, offsets_buf, nblocks, _SCAN_TILE_B, tile_e))
+    else:
+        if tile_m & (tile_m - 1):
+            raise ValueError(f"tile_m must be a power of two, got {tile_m}")
+        # Upper bound on the padded total, rounded up to a whole number of
+        # m-tiles so the consumers' grid covers the entire allocation.
+        s_pad = tile_m * ((s + tile_m - 1) // tile_m + num_experts)
+        offsets_padded_buf = torch.empty(tile_e, device=device, dtype=torch.int32)
+        perm = torch.full((s_pad,), -1, device=device, dtype=torch.int32)
+        row_src = torch.full((s_pad,), -1, device=device, dtype=torch.int32)
+        inv_perm = torch.full((s,), -1, device=device, dtype=torch.int32)
+        ct.launch(
+            stream,
+            (1,),
+            _scan_padded_kernel,
+            (
+                counts,
+                block_base,
+                offsets_buf,
+                offsets_padded_buf,
+                nblocks,
+                _SCAN_TILE_B,
+                tile_e,
+                tile_m,
+                s_pad,
+                num_experts,
+            ),
+        )
+
     ct.launch(
         stream,
         (nblocks,),
@@ -221,11 +330,15 @@ def build_routing(top_k_index: Tensor, num_experts: int) -> RoutingPlan:
     )
 
     return RoutingPlan(
-        offsets=offsets_pad[:num_experts],
+        offsets=offsets_buf[:num_experts],
         perm=perm,
         inv_perm=inv_perm,
         row_src=row_src,
         num_tokens=num_tokens,
         top_k=top_k,
         num_experts=num_experts,
+        offsets_padded=None if offsets_padded_buf is None else offsets_padded_buf[:num_experts],
+        offsets_padded_full=offsets_padded_buf,
+        tile_m=tile_m,
+        s_pad=s_pad,
     )

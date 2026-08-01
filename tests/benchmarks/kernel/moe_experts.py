@@ -27,7 +27,9 @@ NUM_EXPERTS = 128
 TOP_K = 8
 
 # Substrings that identify a grouped-GEMM kernel in the profiler trace. Everything
-# else launched inside the experts forward/backward is scaffolding.
+# else launched inside the experts forward/backward is scaffolding. The bastile
+# CuTile GEMM kernels (_f1/_f2/_b2/_b3) count as GEMM; its combine/routing/
+# streaming kernels count as the (fused, much smaller) scaffolding.
 _GEMM_MARKERS = (
     "grouped",
     "gemm",
@@ -41,6 +43,10 @@ _GEMM_MARKERS = (
     "s16816",
     "wgrad",
     "dgrad",
+    "_f1_gateup",
+    "_f2_down",
+    "_b2_down_dgrad",
+    "_b3_up_dgrad",
 )
 
 
@@ -91,13 +97,22 @@ class Breakdown:
         return self.scaffold_us / self.total_us if self.total_us else 0.0
 
 
-def profile_experts(experts, hidden_states, index, weights, backward: bool, iters: int = 20) -> Breakdown:
-    """Profile `iters` forward (and optionally backward) passes, bucketed by kernel."""
+def profile_experts(experts, hidden_states, index, weights, backward: bool, iters: int = 20, forward_fn=None) -> Breakdown:
+    """Profile `iters` forward (and optionally backward) passes, bucketed by kernel.
+
+    ``forward_fn(hidden_states, index, weights)`` overrides the module call so
+    alternative implementations (e.g. bastile's fused kernels) can be profiled
+    against the same parameter tensors.
+    """
+    fwd = forward_fn if forward_fn is not None else experts
+
     def step():
-        out = experts(hidden_states, index, weights)
+        out = fwd(hidden_states, index, weights)
         if backward:
             out.backward(torch.ones_like(out), retain_graph=False)
             hidden_states.grad = None
+            if weights.requires_grad:
+                weights.grad = None
             experts.gate_up_proj.grad = None
             experts.down_proj.grad = None
 
@@ -290,12 +305,19 @@ def run(token_counts, impls, backward: bool, json_out: str | None = None):
         )
 
         for impl in impls:
-            if impl not in ALL_EXPERTS_FUNCTIONS.valid_keys() and impl != "eager":
+            if impl == "bastile":
+                from bastile.ops.moe import moe_experts as _bastile_moe
+            elif impl not in ALL_EXPERTS_FUNCTIONS.valid_keys() and impl != "eager":
                 print(f"  [skip] {impl}: not registered")
                 continue
 
             experts = build_experts()
-            experts.config._experts_implementation = impl
+            forward_fn = None
+            if impl == "bastile":
+                def forward_fn(hs, idx, w, _e=experts):
+                    return _bastile_moe(hs, idx, w, _e.gate_up_proj, _e.down_proj, _e.num_experts)
+            else:
+                experts.config._experts_implementation = impl
             hidden_states = torch.randn(
                 num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=backward
             )
@@ -304,8 +326,8 @@ def run(token_counts, impls, backward: bool, json_out: str | None = None):
                 weights = weights.detach().requires_grad_(True)
 
             try:
-                bd = profile_experts(experts, hidden_states, index, weights, backward)
-            except Exception as exc:  # noqa: BLE001 - report and continue across impls
+                bd = profile_experts(experts, hidden_states, index, weights, backward, forward_fn=forward_fn)
+            except Exception as exc:  # report and continue across impls
                 print(f"  [skip] {impl}: {type(exc).__name__}: {exc}")
                 del experts, hidden_states
                 torch.cuda.empty_cache()
@@ -355,6 +377,23 @@ def run(token_counts, impls, backward: bool, json_out: str | None = None):
 
             del experts, hidden_states, index, weights
             torch.cuda.empty_cache()
+
+    # Head-to-head summary whenever more than one implementation was profiled.
+    by_tokens: dict[int, dict[str, float]] = {}
+    for r in results:
+        by_tokens.setdefault(r["tokens"], {})[r["impl"]] = r["total_us"]
+    if any(len(v) > 1 for v in by_tokens.values()):
+        mode = "fwd+bwd" if backward else "fwd"
+        print(f"\n{'=' * 96}")
+        print(f"Summary ({mode}, device time per call)")
+        print(f"{'=' * 96}")
+        for tokens in sorted(by_tokens):
+            row = by_tokens[tokens]
+            parts = [f"{impl} {us:9.1f} us" for impl, us in row.items()]
+            line = f"  tokens {tokens:6d}: " + " | ".join(parts)
+            if "grouped_mm" in row and "bastile" in row:
+                line += f" | bastile speedup {row['grouped_mm'] / row['bastile']:.2f}x"
+            print(line)
 
     if json_out:
         with open(json_out, "w") as fh:

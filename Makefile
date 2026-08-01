@@ -38,6 +38,12 @@ test:
 	uv run python3 -m tests.ops.run_all
 	uv run python3 -m tests.ops.test_rope_interleaved
 	uv run python3 -m tests.ops.test_cohere2_moe_patches
+	uv run python3 -m tests.ops.test_moe_experts
+
+# Kernel micro-benchmark: MoE experts (grouped_mm vs bastile fused kernels)
+bench-moe:
+	uv run python3 -u -m tests.benchmarks.kernel.moe_experts --impls grouped_mm bastile --tokens 2048 8192 16384
+	uv run python3 -u -m tests.benchmarks.kernel.moe_experts --impls grouped_mm bastile --tokens 2048 8192 16384 --backward
 
 # Lint and format
 lint:
