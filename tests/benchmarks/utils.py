@@ -53,8 +53,8 @@ def get_peak_bandwidth() -> float:
     ensure_cuda_available()
     props = torch.cuda.get_device_properties(0)
     name = props.name.lower()
-    if "b200" in name:
-        return 8000.0  # GB/s (B200 HBM3e)
+    if "b200" in name or "gb200" in name:
+        return 8000.0  # GB/s (B200 / GB200 Blackwell die, HBM3e)
     elif "h100" in name:
         return 3350.0
     elif "a100" in name:
