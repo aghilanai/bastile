@@ -122,20 +122,29 @@ launch (bit-parity with our reference anyway). Full kernel:
 
 ---
 
-## Bug 4 — tileiras hang (>10 min) on a previously-working scatter kernel shape
+## Bug 4 — tileiras hang (>150 s watchdog) compiling a scatter kernel: trigger is the index dtype (int32 hangs, int64 compiles in 1.4 s)
 
 **Symptom.** A counting-sort scatter kernel (one-hot prefix-sum ranking, ~60
-lines, copied verbatim into the repro) hangs tileiras at tile shape
-(tile_s=128, tile_e=128) **in this environment** — verified still compiling
-when killed at 900 s — while (tile_s=64, tile_e=256) and (tile_s=8,
-tile_e=2048) compile in ~4 s. (128, 128) is exactly the shape our library
-picks for 128 experts. The same kernel source at the same shape compiled
-successfully earlier in the same project's history, so this may be sensitive
-to toolchain/driver versions; we did not bisect. Full kernel:
-`src/bastile/ops/moe/routing.py` (`_scatter_kernel`).
+lines, copied verbatim into the repro) at tile shape (tile_s=128, tile_e=128)
+hangs tileiras **when the id input array is int32** — verified still
+compiling when killed at 900 s — while the **identical kernel at the
+identical shape with int64 ids compiles in 1.4 s**. Bisection across the
+other knobs shows they are irrelevant: int32 hangs at S=16384 and S=32768 and
+at grid sizes 8 and 148; int64 passes at all of them. Neighboring tile shapes
+((64, 256), (8, 2048)) compile in ~4 s even with int32.
 
-**Repro:** `docs/tileir_repro/bug4_scatter_128x128_hang.py` (the failing case
-is stopped by a 120 s compile watchdog, so the script always terminates)
+(128, 128) is exactly the shape our library picks for 128 experts; we never
+hit the hang in production only because HuggingFace routers emit int64
+`torch.topk` indices. We now defensively upcast int32 ids at the library
+boundary.
+
+**Impact.** Any user feeding int32 indices to a 128-bin scatter of this form
+gets an unbounded compile with no diagnostic. The dtype-dependence should
+make this easy to isolate in the specialization path.
+
+**Repro:** `docs/tileir_repro/bug4_scatter_128x128_hang.py` (three cases:
+int32 @ (128,128) → watchdog timeout; int64 @ (128,128) → ok ~1.4 s;
+int32 @ (64,256) → ok ~4 s)
 
 ---
 
@@ -145,8 +154,9 @@ is stopped by a 120 s compile watchdog, so the script always terminates)
    fail fast with a diagnostic — never SIGSEGV.
 2. Bug 2: unroll budget for `ct.Constant` trip counts, or a documented switch.
 3. Bug 3: fix or diagnose the bf16 small-width MMA path.
-4. Bug 4: investigate the scatter-shape hang; a compile-time watchdog with an
-   actionable error would already help.
+4. Bug 4: int32-vs-int64 index dtype flips a (128,128) scatter kernel between
+   a 1.4 s compile and an unbounded hang — the minimal delta should pinpoint
+   the responsible specialization path.
 
 We are happy to provide the full kernels, cubins, and Tile IR dumps for any
 of these.

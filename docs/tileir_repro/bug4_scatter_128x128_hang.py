@@ -11,15 +11,19 @@ import os, subprocess, sys, time
 
 COMPILER_TIMEOUT = 120
 # name: (TILE_S, TILE_E, expected, note)
+# (tile_s, tile_e, ids dtype, expected, note). The ONLY difference between
+# the failing and first passing case is the id dtype: int32 hangs, int64
+# compiles in ~1.4 s at the identical shape. S / grid size are irrelevant
+# (int32 hangs at S=16384 and 32768, grids 8 and 148).
 CASES = {
-    "ts128-te128": (128, 128, "timeout", "128-row x 128-bin tile  << BUG (>900 s)"),
-    "ts64-te256": (64, 256, "ok", "64-row x 256-bin tile"),
-    "ts8-te2048": (8, 2048, "ok", "8-row x 2048-bin tile"),
+    "ts128-te128-i32": (128, 128, "i32", "timeout", "128x128, int32 ids  << BUG (unbounded)"),
+    "ts128-te128-i64": (128, 128, "i64", "ok", "128x128, int64 ids (only delta: dtype)"),
+    "ts64-te256-i32": (64, 256, "i32", "ok", "64x256, int32 ids"),
 }
 
 if len(sys.argv) == 1:  # ---- driver ----
     repro = True
-    for name, (ts, te, expected, note) in CASES.items():
+    for name, (ts, te, dt, expected, note) in CASES.items():
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="0",
                    CUDA_TILE_COMPILER_TIMEOUT_SEC=str(COMPILER_TIMEOUT))
         try:
@@ -80,10 +84,11 @@ def _scatter_kernel(ids, block_base, perm, inv_perm, row_src, S: ConstInt, TOP_K
 
 
 def worker(name):
-    tile_s, tile_e, _, _ = CASES[name]
+    tile_s, tile_e, dt, _, _ = CASES[name]
     S, top_k, nblocks = 32768, 8, 8
     num_experts = tile_e  # pow2 bin count == histogram width
-    ids = torch.randint(0, num_experts, (S,), device="cuda", dtype=torch.int32)
+    dtype = torch.int64 if dt == "i64" else torch.int32
+    ids = torch.randint(0, num_experts, (S,), device="cuda", dtype=dtype)
     block_base = torch.zeros(nblocks, tile_e, device="cuda", dtype=torch.int32)
     perm = torch.full((S,), -1, device="cuda", dtype=torch.int32)
     inv_perm = torch.full((S,), -1, device="cuda", dtype=torch.int32)

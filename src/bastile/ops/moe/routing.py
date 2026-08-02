@@ -292,6 +292,13 @@ def build_routing(top_k_index: Tensor, num_experts: int, tile_m: int | None = No
     device = top_k_index.device
 
     ids = top_k_index.reshape(-1)
+    if ids.dtype != torch.int64:
+        # tileiras hangs (>150 s) compiling _scatter_kernel specialized for
+        # int32 ids at (tile_s=128, tile_e=128) — the exact 128-expert shape —
+        # while the int64 specialization compiles in ~1.4 s. HF routers emit
+        # int64 (torch.topk), so normalize instead of gambling on dtype.
+        # See docs/tileir_bug_report.md bug 4.
+        ids = ids.long()
     if not ids.is_contiguous():
         ids = ids.contiguous()
 

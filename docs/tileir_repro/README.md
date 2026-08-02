@@ -84,3 +84,9 @@ experts.
 | ts128-te128 | **compiler timeout: >120 s in-script; >900 s verified separately** |
 | ts64-te256 | ok, 3.9 s |
 | ts8-te2048 | ok, 3.3 s |
+
+
+**Bug 4 update (2026-08-02):** bisection isolated the true trigger as the id
+array dtype: int32 at (128,128) hangs (watchdog kill at 120/900 s); int64 at
+the identical shape compiles in 1.4 s; S (16384/32768) and grid (8/148) are
+irrelevant. The repro's three cases now demonstrate exactly this delta.
